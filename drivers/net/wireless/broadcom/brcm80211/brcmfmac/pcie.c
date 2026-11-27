@@ -3254,7 +3254,6 @@ static void brcmf_pcie_reset_rc_l1ss(struct pci_dev *ep)
 
 	if (!rc)
 		return;
-	pcie_capability_clear_word(rc, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_ASPMC);
 	rc_l1ss = pci_find_ext_capability(rc, PCI_EXT_CAP_ID_L1SS);
 	if (rc_l1ss) {
 		pci_read_config_dword(rc, rc_l1ss + PCI_L1SS_CTL1, &ctl1);
@@ -3275,7 +3274,6 @@ static void brcmf_pcie_disable_l1ss(struct pci_dev *ep)
 	int l1ss;
 	u32 ctl1;
 
-	pcie_capability_clear_word(ep, PCI_EXP_LNKCTL, PCI_EXP_LNKCTL_ASPMC);
 	l1ss = pci_find_ext_capability(ep, PCI_EXT_CAP_ID_L1SS);
 	if (l1ss) {
 		pci_read_config_dword(ep, l1ss + PCI_L1SS_CTL1, &ctl1);

@@ -483,8 +483,23 @@ static void exynos_zuma_release_pma_reset(struct exynos_pcie *ep)
 /*
  * A config request does not bring the link out of ASPM L1 by itself the way
  * a memory access does; it completes as all-ones.  The vendor raises
- * APP_XFER_PENDING around each one.
+ * APP_XFER_PENDING around each one.  One issued before the link is back in
+ * L0 still completes as all-ones.
  */
+static void exynos_zuma_pcie_cfg_wake(struct dw_pcie *pci)
+{
+	u32 val;
+
+	exynos_pcie_writel(pci->elbi_base, 1, PCIE_ZUMA_APP_XFER_PENDING);
+	val = exynos_pcie_readl(pci->elbi_base, PCIE_ZUMA_RDLH_LINKUP);
+	val &= LTSSM_STATE_MASK;
+	if (val < DW_PCIE_LTSSM_RCVRY_LOCK || val > DW_PCIE_LTSSM_L1_IDLE)
+		return;
+	readl_poll_timeout_atomic(pci->elbi_base + PCIE_ZUMA_RDLH_LINKUP, val,
+				  (val & LTSSM_STATE_MASK) == DW_PCIE_LTSSM_L0,
+				  1, 2000);
+}
+
 static int exynos_zuma_pcie_rd_other_conf(struct pci_bus *bus,
 					  unsigned int devfn, int where,
 					  int size, u32 *val)
@@ -495,7 +510,7 @@ static int exynos_zuma_pcie_rd_other_conf(struct pci_bus *bus,
 					PCIE_ZUMA_APP_XFER_PENDING);
 	int ret;
 
-	exynos_pcie_writel(pci->elbi_base, 1, PCIE_ZUMA_APP_XFER_PENDING);
+	exynos_zuma_pcie_cfg_wake(pci);
 	ret = ep->dw_child_ops->read(bus, devfn, where, size, val);
 	exynos_pcie_writel(pci->elbi_base, pending, PCIE_ZUMA_APP_XFER_PENDING);
 	return ret;
@@ -511,7 +526,7 @@ static int exynos_zuma_pcie_wr_other_conf(struct pci_bus *bus,
 					PCIE_ZUMA_APP_XFER_PENDING);
 	int ret;
 
-	exynos_pcie_writel(pci->elbi_base, 1, PCIE_ZUMA_APP_XFER_PENDING);
+	exynos_zuma_pcie_cfg_wake(pci);
 	ret = ep->dw_child_ops->write(bus, devfn, where, size, val);
 	exynos_pcie_writel(pci->elbi_base, pending, PCIE_ZUMA_APP_XFER_PENDING);
 	return ret;

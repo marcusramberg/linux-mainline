@@ -1167,7 +1167,8 @@ int dw_pcie_setup_rc(struct dw_pcie_rp *pp)
 	 * the platform uses its own address translation component rather than
 	 * ATU, so we should not program the ATU here.
 	 */
-	if (pp->bridge->child_ops == &dw_child_pcie_ops || pp->ecam_enabled) {
+	if (pp->ecam_enabled ||
+	    pp->bridge->child_ops->map_bus == dw_pcie_other_conf_map_bus) {
 		ret = dw_pcie_iatu_setup(pp);
 		if (ret)
 			return ret;
