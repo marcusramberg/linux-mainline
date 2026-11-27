@@ -190,6 +190,9 @@ struct exynos_pcie {
 	bool				wifi_l1ss_armed;
 	/* wifi runtime-relink state (mirrors cp_phy_off for CH1) */
 	bool				wifi_phy_off;
+	/* the DWC child config ops, wrapped to wake the link out of L1 */
+	const struct pci_ops		*dw_child_ops;
+	struct pci_ops			child_ops;
 };
 
 static void exynos_pcie_writel(void __iomem *base, u32 val, u32 reg)
@@ -477,12 +480,72 @@ static void exynos_zuma_release_pma_reset(struct exynos_pcie *ep)
 	exynos_pcie_writel(elbi, 1, PCIE_ZUMA_PMA_RST_PCS);
 }
 
+/*
+ * A config request does not bring the link out of ASPM L1 by itself the way
+ * a memory access does; it completes as all-ones.  The vendor raises
+ * APP_XFER_PENDING around each one.  One issued before the link is back in
+ * L0 still completes as all-ones.
+ */
+static void exynos_zuma_pcie_cfg_wake(struct dw_pcie *pci)
+{
+	u32 val;
+
+	exynos_pcie_writel(pci->elbi_base, 1, PCIE_ZUMA_APP_XFER_PENDING);
+	val = exynos_pcie_readl(pci->elbi_base, PCIE_ZUMA_RDLH_LINKUP);
+	val &= LTSSM_STATE_MASK;
+	if (val < DW_PCIE_LTSSM_RCVRY_LOCK || val > DW_PCIE_LTSSM_L1_IDLE)
+		return;
+	readl_poll_timeout_atomic(pci->elbi_base + PCIE_ZUMA_RDLH_LINKUP, val,
+				  (val & LTSSM_STATE_MASK) == DW_PCIE_LTSSM_L0,
+				  1, 2000);
+}
+
+static int exynos_zuma_pcie_rd_other_conf(struct pci_bus *bus,
+					  unsigned int devfn, int where,
+					  int size, u32 *val)
+{
+	struct dw_pcie *pci = to_dw_pcie_from_pp(bus->sysdata);
+	struct exynos_pcie *ep = to_exynos_pcie(pci);
+	u32 pending = exynos_pcie_readl(pci->elbi_base,
+					PCIE_ZUMA_APP_XFER_PENDING);
+	int ret;
+
+	exynos_zuma_pcie_cfg_wake(pci);
+	ret = ep->dw_child_ops->read(bus, devfn, where, size, val);
+	exynos_pcie_writel(pci->elbi_base, pending, PCIE_ZUMA_APP_XFER_PENDING);
+	return ret;
+}
+
+static int exynos_zuma_pcie_wr_other_conf(struct pci_bus *bus,
+					  unsigned int devfn, int where,
+					  int size, u32 val)
+{
+	struct dw_pcie *pci = to_dw_pcie_from_pp(bus->sysdata);
+	struct exynos_pcie *ep = to_exynos_pcie(pci);
+	u32 pending = exynos_pcie_readl(pci->elbi_base,
+					PCIE_ZUMA_APP_XFER_PENDING);
+	int ret;
+
+	exynos_zuma_pcie_cfg_wake(pci);
+	ret = ep->dw_child_ops->write(bus, devfn, where, size, val);
+	exynos_pcie_writel(pci->elbi_base, pending, PCIE_ZUMA_APP_XFER_PENDING);
+	return ret;
+}
+
 static int exynos_zuma_pcie_host_init(struct dw_pcie_rp *pp)
 {
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
 	struct exynos_pcie *ep = to_exynos_pcie(pci);
 
 	pp->bridge->ops = &exynos_pci_ops;
+	/* host_init runs again on resume */
+	if (pp->bridge->child_ops && pp->bridge->child_ops != &ep->child_ops) {
+		ep->dw_child_ops = pp->bridge->child_ops;
+		ep->child_ops = *ep->dw_child_ops;
+		ep->child_ops.read = exynos_zuma_pcie_rd_other_conf;
+		ep->child_ops.write = exynos_zuma_pcie_wr_other_conf;
+		pp->bridge->child_ops = &ep->child_ops;
+	}
 
 	exynos_pcie_assert_core_reset(ep);
 
@@ -572,24 +635,15 @@ static int exynos_zuma_pcie_start_link(struct dw_pcie *pci)
 	dw_pcie_dbi_ro_wr_en(pci);
 	dw_pcie_writel_dbi(pci, PCIE_AUX_CLK_FREQ_OFF, PCIE_AUX_CLK_FREQ_26MHZ);
 
-	/*
-	 * Do not advertise ASPM L1 on this link. Reliable L1 exit on the
-	 * Synopsys PHY requires a CLKREQ#/LTR handshake that the endpoint
-	 * driver is expected to negotiate once the device is fully up; until
-	 * then the link cannot reliably leave L1 and config-space accesses
-	 * time out. Clear the root port's advertised L1 support so the PCI
-	 * core never enables ASPM L1 on this link.
-	 */
-	exp_cap = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
-	val = dw_pcie_readl_dbi(pci, exp_cap + PCI_EXP_LNKCAP);
-	val &= ~PCI_EXP_LNKCAP_ASPM_L1;
-	if (!ep->cp_power)
+	if (!ep->cp_power) {
 		/* Wi-Fi: advertise Gen3 in LNKCAP so the link may upshift */
+		exp_cap = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+		val = dw_pcie_readl_dbi(pci, exp_cap + PCI_EXP_LNKCAP);
 		val = (val & ~PCI_EXP_LNKCAP_SLS) | PCI_EXP_LNKCAP_SLS_8_0GB;
-	dw_pcie_writel_dbi(pci, exp_cap + PCI_EXP_LNKCAP, val);
-	if (!ep->cp_power)
+		dw_pcie_writel_dbi(pci, exp_cap + PCI_EXP_LNKCAP, val);
 		/* this PHY trains Gen3 without EQ phases 2/3 */
 		dw_pcie_writel_dbi(pci, PCIE_GEN3_RELATED, GEN3_EQ_OFF);
+	}
 	dw_pcie_dbi_ro_wr_dis(pci);
 
 	if (!ep->cp_power) {
