@@ -25,6 +25,17 @@
 	host-wake-gpios = <&gpa5 3 GPIO_ACTIVE_HIGH>;	/* WL_HOST_WAKE */
 	device-wake-gpios = <&gph3 5 GPIO_ACTIVE_HIGH>;	/* WL_DEV_WAKE */
 	status = "okay";
+
+	/* The root port, spelled out to carry the ASPM limit. */
+	pcie@0,0 {
+		reg = <0x0 0x0 0x0 0x0 0x0>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		device_type = "pci";
+		ranges;
+		/* L1 substates do not exit: CLKREQ# is never re-asserted. */
+		aspm-no-l1ss;
+	};
 };
 
 / {

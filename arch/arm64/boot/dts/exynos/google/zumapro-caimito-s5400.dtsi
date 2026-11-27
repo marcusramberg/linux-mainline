@@ -92,6 +92,7 @@
 		#size-cells = <2>;
 		device_type = "pci";
 		ranges;
+		aspm-no-l1ss;
 
 		modem@0,0 {
 			compatible = "samsung,s5400-modem";
