@@ -2046,6 +2046,26 @@ static int brcmf_pcie_get_blob(struct device *dev, const struct firmware **fw,
 	return 0;
 }
 
+/* Chip reset and firmware download fail with the link resting in L1 */
+static void brcmf_pcie_hold_l1(struct pci_dev *ep, bool hold)
+{
+	struct pci_dev *rc = pci_upstream_bridge(ep);
+
+	if (!rc)
+		return;
+	if (hold) {
+		pcie_capability_clear_word(ep, PCI_EXP_LNKCTL,
+					   PCI_EXP_LNKCTL_ASPM_L1);
+		pcie_capability_clear_word(rc, PCI_EXP_LNKCTL,
+					   PCI_EXP_LNKCTL_ASPM_L1);
+	} else if (pcie_aspm_enabled(ep)) {
+		pcie_capability_set_word(rc, PCI_EXP_LNKCTL,
+					 PCI_EXP_LNKCTL_ASPM_L1);
+		pcie_capability_set_word(ep, PCI_EXP_LNKCTL,
+					 PCI_EXP_LNKCTL_ASPM_L1);
+	}
+}
+
 static int brcmf_pcie_reset(struct device *dev)
 {
 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
@@ -2067,6 +2087,7 @@ static int brcmf_pcie_reset(struct device *dev)
 	brcmf_pcie_release_irq(devinfo);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
+	brcmf_pcie_hold_l1(devinfo->pdev, true);
 	brcmf_pcie_reset_device(devinfo);
 
 	fwreq = brcmf_pcie_prepare_fw_request(devinfo);
@@ -3499,6 +3520,7 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 	 * L1.2 threshold, and optionally L1SS/ASPM-L1 entry). Gated + staged so
 	 * it cannot wedge the link -- see brcmf_pcie_enable_l1ss(). */
 	brcmf_pcie_enable_l1ss(devinfo);
+	brcmf_pcie_hold_l1(devinfo->pdev, false);
 
 	brcmf_pcie_bus_console_read(devinfo, false);
 
@@ -3800,6 +3822,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 * we touch the device -- otherwise a wedged link from a previous attempt
 	 * makes this probe fail (D3cold-can't-exit). */
 	brcmf_pcie_reset_rc_l1ss(pdev);
+	brcmf_pcie_hold_l1(pdev, true);
 
 	/* The device consumes 64-bit DMA addresses -- see
 	 * brcmf_pcie_init_dmabuffer_for_device(), which writes the high half to
