@@ -530,7 +530,7 @@ static int dpu_dma_probe(struct platform_device *pdev)
 	if (ret && ret != -ENODEV)
 		dev_warn(dev, "no framebuffer pool (%d); using global CMA\n", ret);
 
-	ctx->aclk = devm_clk_get_enabled(dev, "aclk");
+	ctx->aclk = devm_clk_get(dev, "aclk");
 	if (IS_ERR(ctx->aclk))
 		return dev_err_probe(dev, PTR_ERR(ctx->aclk),
 				     "cannot get aclk\n");
@@ -586,10 +586,29 @@ static const struct of_device_id dpu_dma_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, dpu_dma_of_match);
 
+static int dpu_dma_runtime_suspend(struct device *dev)
+{
+	struct exynos_dpu_dma_context *ctx = dev_get_drvdata(dev);
+
+	clk_disable_unprepare(ctx->aclk);
+	return 0;
+}
+
+static int dpu_dma_runtime_resume(struct device *dev)
+{
+	struct exynos_dpu_dma_context *ctx = dev_get_drvdata(dev);
+
+	return clk_prepare_enable(ctx->aclk);
+}
+
+static DEFINE_RUNTIME_DEV_PM_OPS(dpu_dma_pm_ops, dpu_dma_runtime_suspend,
+				 dpu_dma_runtime_resume, NULL);
+
 struct platform_driver dpu_dma_driver = {
 	.probe = dpu_dma_probe,
 	.driver = {
 		.name = "exynos-dpu-dma",
+		.pm = pm_ptr(&dpu_dma_pm_ops),
 		.of_match_table = dpu_dma_of_match,
 	},
 };

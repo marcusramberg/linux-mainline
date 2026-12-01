@@ -109,7 +109,7 @@ static int dpp_probe(struct platform_device *pdev)
 	if (of_property_read_u32(dev->of_node, "dpp,id", &dpp->type))
 		dpp->type = 5;
 
-	dpp->aclk = devm_clk_get_enabled(dpp->dev, "aclk");
+	dpp->aclk = devm_clk_get(dpp->dev, "aclk");
 	if (IS_ERR(dpp->aclk))
 		return dev_err_probe(dev, PTR_ERR(dpp->aclk),
 				     "cannot get aclk\n");
@@ -128,10 +128,29 @@ static int dpp_probe(struct platform_device *pdev)
 	return component_add(dev, &dpp_component_ops);
 }
 
+static int dpp_runtime_suspend(struct device *dev)
+{
+	struct exynos_dpp_context *dpp = dev_get_drvdata(dev);
+
+	clk_disable_unprepare(dpp->aclk);
+	return 0;
+}
+
+static int dpp_runtime_resume(struct device *dev)
+{
+	struct exynos_dpp_context *dpp = dev_get_drvdata(dev);
+
+	return clk_prepare_enable(dpp->aclk);
+}
+
+static DEFINE_RUNTIME_DEV_PM_OPS(dpp_pm_ops, dpp_runtime_suspend,
+				 dpp_runtime_resume, NULL);
+
 struct platform_driver dpp_driver = {
 	.probe = dpp_probe,
 	.driver = {
 		.name = "exynos-dpp",
+		.pm = pm_ptr(&dpp_pm_ops),
 		.of_match_table = dpp_of_match,
 	},
 };

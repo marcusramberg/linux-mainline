@@ -2030,7 +2030,7 @@ static int decon_probe(struct platform_device *pdev)
 	if (!ctx->cal_ops)
 		return -ENODEV;
 
-	ctx->aclk = devm_clk_get_enabled(dev, "aclk");
+	ctx->aclk = devm_clk_get(dev, "aclk");
 	if (IS_ERR(ctx->aclk))
 		return dev_err_probe(dev, PTR_ERR(ctx->aclk),
 				     "cannot get aclk\n");
@@ -2113,10 +2113,29 @@ static int decon_probe(struct platform_device *pdev)
 	return component_add(dev, &decon_component_ops);
 }
 
+static int decon_runtime_suspend(struct device *dev)
+{
+	struct decon_context *ctx = dev_get_drvdata(dev);
+
+	clk_disable_unprepare(ctx->aclk);
+	return 0;
+}
+
+static int decon_runtime_resume(struct device *dev)
+{
+	struct decon_context *ctx = dev_get_drvdata(dev);
+
+	return clk_prepare_enable(ctx->aclk);
+}
+
+static DEFINE_RUNTIME_DEV_PM_OPS(decon_pm_ops, decon_runtime_suspend,
+				 decon_runtime_resume, NULL);
+
 struct platform_driver decon_driver = {
 	.probe		= decon_probe,
 	.driver		= {
 		.name	= "exynos9-decon",
+		.pm	= pm_ptr(&decon_pm_ops),
 		.of_match_table = decon_driver_dt_match,
 	},
 };

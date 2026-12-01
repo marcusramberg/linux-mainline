@@ -4972,7 +4972,7 @@
 		sysreg_cam0: sysreg_dpu: syscon@19420000 {
 			compatible = "google,gs101-dpu-sysreg", "syscon";
 			reg = <0x19420000 0x10000>;
-			clocks = <&cmu_dpu CLK_GOUT_DPU_SYSREG_DPU_PCLK>;
+			/* no clocks: regmap would hold it prepared and pin pd_dpub */
 		};
 
 		/*

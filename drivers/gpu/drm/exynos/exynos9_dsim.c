@@ -1248,8 +1248,7 @@ static int zuma_dsim_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(dsim->sysreg),
 				     "failed to get disp-sysreg\n");
 
-	/* keep the DSIM block clocked+powered; the bootloader link stays up */
-	dsim->bus_clk = devm_clk_get_optional_enabled(dev, "bus_clk");
+	dsim->bus_clk = devm_clk_get_optional(dev, "bus_clk");
 	if (IS_ERR(dsim->bus_clk))
 		return dev_err_probe(dev, PTR_ERR(dsim->bus_clk),
 				     "failed to get bus_clk\n");
@@ -1293,11 +1292,30 @@ static const struct of_device_id zuma_dsim_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, zuma_dsim_of_match);
 
+static int zuma_dsim_runtime_suspend(struct device *dev)
+{
+	struct zuma_dsim *dsim = dev_get_drvdata(dev);
+
+	clk_disable_unprepare(dsim->bus_clk);
+	return 0;
+}
+
+static int zuma_dsim_runtime_resume(struct device *dev)
+{
+	struct zuma_dsim *dsim = dev_get_drvdata(dev);
+
+	return clk_prepare_enable(dsim->bus_clk);
+}
+
+static DEFINE_RUNTIME_DEV_PM_OPS(zuma_dsim_pm_ops, zuma_dsim_runtime_suspend,
+				 zuma_dsim_runtime_resume, NULL);
+
 struct platform_driver zuma_dsim_driver = {
 	.probe = zuma_dsim_probe,
 	.remove = zuma_dsim_remove,
 	.driver = {
 		.name = "zuma-dsim",
+		.pm = pm_ptr(&zuma_dsim_pm_ops),
 		.of_match_table = zuma_dsim_of_match,
 	},
 };
