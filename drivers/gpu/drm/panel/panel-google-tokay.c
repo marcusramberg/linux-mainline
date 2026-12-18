@@ -3,9 +3,9 @@
  * Google Pixel 9 (tokay) TK4C MIPI-DSI panel
  *
  * The command sequence and display parameters are derived from Google's
- * downstream panel-gs-tk4c driver.  Only the normal 60/120 Hz modes and DCS
- * brightness are implemented here; LP/HBM and seamless switching remain out
- * of scope for this bring-up driver.
+ * downstream panel-gs-tk4c driver.  Only the normal 60/120 Hz modes, switching
+ * between them with the panel on, and DCS brightness are implemented here;
+ * LP/HBM remain out of scope for this bring-up driver.
  */
 
 #include <linux/backlight.h>
@@ -19,6 +19,7 @@
 
 #include <drm/display/drm_dsc.h>
 #include <drm/display/drm_dsc_helper.h>
+#include <drm/drm_bridge.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_mipi_dsi.h>
@@ -47,6 +48,14 @@ struct tokay_panel {
 	bool pixel_off;
 	/* Reset line was already high at probe: panel running at boot. */
 	bool boot_enabled;
+	/* Between enable and disable, where the DDIC takes a new refresh rate. */
+	bool enabled;
+};
+
+/* For the host to find by our node, and change the refresh rate through. */
+struct tokay_refresh {
+	struct drm_bridge bridge;
+	struct tokay_panel *ctx;
 };
 
 /* Production TK4C PPS configuration (DSC 1.2a, two 540-pixel slices). */
@@ -251,6 +260,8 @@ static int __tokay_panel_disable(struct drm_panel *panel)
 	struct tokay_panel *ctx = to_tokay_panel(panel);
 	struct mipi_dsi_device *dsi = ctx->dsi;
 
+	ctx->enabled = false;
+
 	tk4c_log_ret(dsi, "set_display_off", mipi_dsi_dcs_set_display_off(dsi));
 	tk4c_msleep(dsi, 120);
 	tk4c_log_ret(dsi, "enter_sleep_mode", mipi_dsi_dcs_enter_sleep_mode(dsi));
@@ -365,6 +376,17 @@ static void tokay_report_ddic_id(struct tokay_panel *ctx)
 	tk4c_cmd(dsi, 0xF0, 0xA5, 0xA5);
 }
 
+/* Select 60 or 120 Hz and latch the LTPS update (vendor tk4c_change_frequency). */
+static void tokay_set_refresh(struct mipi_dsi_device *dsi, int hz)
+{
+	TK4C_LOG(&dsi->dev, "frequency select (%d Hz -> 0x83 = 0x%02x)\n",
+		 hz, hz == 60 ? 0x08 : 0x00);
+	tk4c_cmd(dsi, 0xF0, 0x5A, 0x5A);
+	tk4c_cmd(dsi, 0x83, hz == 60 ? 0x08 : 0x00);
+	tk4c_cmd(dsi, 0xF7, 0x2F);
+	tk4c_cmd(dsi, 0xF0, 0xA5, 0xA5);
+}
+
 static int __tokay_panel_enable(struct drm_panel *panel)
 {
 	struct tokay_panel *ctx = to_tokay_panel(panel);
@@ -387,6 +409,7 @@ static int __tokay_panel_enable(struct drm_panel *panel)
 			tokay_report_ddic_id(ctx);
 			tk4c_cmd(dsi, MIPI_DCS_ENTER_NORMAL_MODE);
 			ctx->pixel_off = false;
+			ctx->enabled = true;
 			TK4C_LOG(&dsi->dev, "handoff: kept bootloader panel state, skipped reset and init\n");
 			return 0;
 		}
@@ -444,13 +467,8 @@ static int __tokay_panel_enable(struct drm_panel *panel)
 	tk4c_cmd(dsi, 0xF0, 0xA5, 0xA5);
 	tk4c_cmd(dsi, 0xFC, 0xA5, 0xA5);
 
-	/* Select 60 or 120 Hz and latch the LTPS update. */
-	TK4C_LOG(&dsi->dev, "enable: step frequency select (%d Hz -> 0x83 = 0x%02x)\n",
-		 hz, hz == 60 ? 0x08 : 0x00);
-	tk4c_cmd(dsi, 0xF0, 0x5A, 0x5A);
-	tk4c_cmd(dsi, 0x83, hz == 60 ? 0x08 : 0x00);
-	tk4c_cmd(dsi, 0xF7, 0x2F);
-	tk4c_cmd(dsi, 0xF0, 0xA5, 0xA5);
+	TK4C_LOG(&dsi->dev, "enable: step frequency select\n");
+	tokay_set_refresh(dsi, hz);
 
 	TK4C_LOG(&dsi->dev, "enable: step DSC (%ux%u, %u slices, bpp %u)\n",
 		 tokay_tk4c_dsc.pic_width, tokay_tk4c_dsc.pic_height,
@@ -471,10 +489,35 @@ static int __tokay_panel_enable(struct drm_panel *panel)
 		return ret;
 
 	tokay_report_power_mode(ctx, "after display-on");
+	ctx->enabled = true;
 	TK4C_LOG(&dsi->dev, "enable: full init done\n");
 
 	return 0;
 }
+
+/*
+ * The host tells of every mode here: ahead of a modeset, with the panel off,
+ * and in place of one when only the refresh rate is new, with the panel on.
+ * Both modes share one DSC config, so there is nothing to do in the first
+ * case; enable() selects the rate along with everything else.
+ */
+static void tokay_refresh_mode_set(struct drm_bridge *bridge,
+				   const struct drm_display_mode *mode,
+				   const struct drm_display_mode *adjusted)
+{
+	struct tokay_refresh *refresh =
+		container_of(bridge, struct tokay_refresh, bridge);
+	struct tokay_panel *ctx = refresh->ctx;
+
+	if (!ctx->enabled)
+		return;
+
+	tokay_set_refresh(ctx->dsi, drm_mode_vrefresh(adjusted));
+}
+
+static const struct drm_bridge_funcs tokay_refresh_funcs = {
+	.mode_set = tokay_refresh_mode_set,
+};
 
 static int tokay_panel_get_modes(struct drm_panel *panel,
 				 struct drm_connector *connector)
@@ -616,6 +659,7 @@ static int tokay_panel_backlight_init(struct tokay_panel *ctx)
 static int tokay_panel_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
+	struct tokay_refresh *refresh;
 	struct tokay_panel *ctx;
 	int ret;
 
@@ -657,6 +701,21 @@ static int tokay_panel_probe(struct mipi_dsi_device *dsi)
 		 dsi->dsc ? "set" : "none");
 
 	ctx->panel.prepare_prev_first = true;
+
+	/*
+	 * Before drm_panel_add(): that puts the panel's own bridge under the
+	 * same node, and the host takes the first one it finds there.
+	 */
+	refresh = devm_drm_bridge_alloc(dev, struct tokay_refresh, bridge,
+					&tokay_refresh_funcs);
+	if (IS_ERR(refresh))
+		return PTR_ERR(refresh);
+
+	refresh->ctx = ctx;
+	refresh->bridge.of_node = dev->of_node;
+	ret = devm_drm_bridge_add(dev, &refresh->bridge);
+	if (ret)
+		return ret;
 
 	ret = tokay_panel_backlight_init(ctx);
 	if (ret)
