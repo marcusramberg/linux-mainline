@@ -75,6 +75,8 @@
  * consumed it -- costs us.
  */
 #define KEPLER_RDY_POLL_MS	20
+/* How long a waiting write gives the receiver before raising host-ready again */
+#define KEPLER_RDY_REPULSE_MS	500
 #define KEPLER_WAKE_MS		500
 
 /*
@@ -206,6 +208,32 @@ out:
 }
 
 /*
+ * Raise host-ready again, for a write whose rising edge the receiver did not
+ * answer: one waking up from a low-power state can miss it and then wait for
+ * an edge that the held line never makes. Only for a writer that is the
+ * line's sole holder, so that no one else's assertion is cut short.
+ */
+static void kepler_host_ready_repulse(struct kepler_gnss *kp)
+{
+	unsigned long flags;
+	bool pulse;
+
+	spin_lock_irqsave(&kp->irq_lock, flags);
+	pulse = kp->host_ready == 1;
+	if (pulse)
+		gpiod_set_value(kp->ap2gnss, 0);
+	spin_unlock_irqrestore(&kp->irq_lock, flags);
+	if (!pulse)
+		return;
+
+	usleep_range(100, 200);
+	spin_lock_irqsave(&kp->irq_lock, flags);
+	if (kp->host_ready)
+		gpiod_set_value(kp->ap2gnss, 1);
+	spin_unlock_irqrestore(&kp->irq_lock, flags);
+}
+
+/*
  * The core's read FIFO is finite and kfifo_in() takes what fits, so a short
  * insert is a hole in the middle of a BETP frame -- which user space can only
  * meet by losing the stream's framing.  Say so rather than dropping it
@@ -277,6 +305,7 @@ static int kepler_wait_ready(struct kepler_gnss *kp)
 {
 	unsigned long deadline = jiffies +
 				 msecs_to_jiffies(KEPLER_RDY_TIMEOUT_MS);
+	unsigned long repulse = jiffies + msecs_to_jiffies(KEPLER_RDY_REPULSE_MS);
 
 	for (;;) {
 		/*
@@ -296,6 +325,11 @@ static int kepler_wait_ready(struct kepler_gnss *kp)
 
 		/* Re-arm in case the line was masked and left that way. */
 		kepler_irq_enable(kp);
+
+		if (time_after_eq(jiffies, repulse)) {
+			kepler_host_ready_repulse(kp);
+			repulse = jiffies + msecs_to_jiffies(KEPLER_RDY_REPULSE_MS);
+		}
 	}
 }
 
@@ -435,7 +469,10 @@ static int kepler_write_raw(struct gnss_device *gdev,
 	}
 	if (ret) {
 		dev_err_ratelimited(&kp->spi->dev,
-				    "timed out waiting for GNSS ready\n");
+				    "timed out waiting for GNSS ready (ready %d, host-ready %d x%u, irq %s, rx %d, writes %d)\n",
+				    gpiod_get_value(kp->gnss2ap), gpiod_get_value(kp->ap2gnss),
+				    kp->host_ready, kp->irq_on ? "on" : "off",
+				    atomic_read(&kp->rx_active), atomic_read(&kp->tx_pending));
 		goto out_unlock;
 	}
 
