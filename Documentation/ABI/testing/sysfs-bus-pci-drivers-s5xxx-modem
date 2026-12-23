@@ -1,0 +1,11 @@
+What:		/sys/bus/pci/drivers/s5xxx-modem/.../gnss_codeload
+Date:		December 2026
+KernelVersion:	7.5
+Contact:	netdev@vger.kernel.org
+Description:	(WO) Writing anything to this file makes the modem load the
+		firmware of its GNSS receiver again and restart the receiver.
+		The receiver can stop to respond, and this gets it to work
+		again without a reset of the modem.
+
+		The write returns when the receiver has been started. It fails
+		with EAGAIN while the modem is not online.
