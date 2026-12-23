@@ -4,21 +4,17 @@
 $id: http://devicetree.org/schemas/net/wwan/samsung,s5xxx-modem.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Samsung Exynos s5300/s5400 Modem (PCIe)
+title: Samsung Exynos Modem 5300/5400
 
 maintainers:
   - Steffen Deusch <steffen@deusch.me>
+  - Trijal Saha <trijalsaha2012@gmail.com>
 
-description: >
-  Discrete Samsung Exynos modem companion chip attached over PCIe, as found on
-  Google Tensor boards: the s5300 (e.g. tegu) and the s5400 (e.g. komodo).
-  The AP stages the first-stage CP bootloader in a DRAM carveout, publishes it
-  through a second carveout that doubles as the PCIe MSI target, and completes
-  a shared-memory command handshake.
-
-  The modem is a PCI endpoint, so its node goes under the root port it sits
-  behind, per pci-bus.yaml. The driver binds to the enumerated device and the
-  PCI core attaches this node to it.
+description:
+  The Samsung Exynos Modem 5300 and 5400 are cellular modems that are connected
+  over PCIe. They have no storage. The host loads the firmware, and it shares
+  memory with the modem for messages and IP packets. While the modem is idle the
+  PCIe link is down, and a few GPIOs tell when one of the sides needs it.
 
 properties:
   compatible:
@@ -32,15 +28,12 @@ properties:
     maxItems: 1
 
   memory-region:
-    minItems: 2
     items:
-      - description: IPC shared-memory carveout (boot image staging, command
-          words and message queues)
-      - description: MSI carveout the CP reports boot progress into
-      - description: PKTPROC carveout the CP DMAs downlink packets into
+      - description: Memory for the firmware and for messages
+      - description: Memory where the modem writes its boot status and its MSIs
+      - description: Memory for IP packets
 
   memory-region-names:
-    minItems: 2
     items:
       - const: ipc
       - const: msi
@@ -48,15 +41,12 @@ properties:
 
   firmware-name:
     maxItems: 1
-    description: First-stage CP bootloader (the BOOT entry of the vendor
-      modem image TOC).
+    description: Firmware image with a table of contents
 
   resets:
     items:
-      - description: The PCIe link. The CP bootloader drops the link part way
-          through its boot and re-requests it over CP2AP_WAKEUP, so asserting
-          and deasserting are driven separately with a wait in between.
-      - description: Power cycle of the modem.
+      - description: PCIe link
+      - description: Power cycle of the modem
 
   reset-names:
     items:
@@ -65,44 +55,35 @@ properties:
 
   ap2cp-active-gpios:
     maxItems: 1
-    description: AP2CP_PDA_ACTIVE; high while the AP is not asleep.
+    description: Output that tells the modem that the system is not asleep
 
   ap2cp-wakeup-gpios:
     maxItems: 1
-    description: AP2CP_WAKEUP; high while the AP needs the PCIe link.
-
-  cp2ap-wakeup-gpios:
-    maxItems: 1
-    description: CP-driven line signalling the CP is awake / ready to
-      re-link.
+    description: Output that tells the modem that the host needs the PCIe link
 
   cp2ap-active-gpios:
     maxItems: 1
-    description: CP2AP_PHONE_ACTIVE; high while the CP runs, a falling edge
-      after ONLINE indicates a CP crash.  Optional (crash diagnosis).
+    description: Input that is active while the firmware of the modem runs
 
-  cp-partial-rst-gpios:
+  cp2ap-wakeup-gpios:
     maxItems: 1
-    description: AP2CP_PARTIAL_RST_N; the AP holds this active-low line high
-      (deasserted) or MAIN samples it as a partial-reset request and
-      self-resets after ONLINE.  Optional.
+    description: Input that is active while the modem needs the PCIe link
 
-  samsung,gnss:
-    $ref: /schemas/types.yaml#/definitions/phandle
-    description:
-      The GNSS receiver whose firmware this modem stages into its shared
-      memory. The modem fills in the receiver's configuration block from that
-      node's properties while booting it.
+  partial-reset-gpios:
+    maxItems: 1
+    description: Output that makes the firmware of the modem restart
 
 required:
   - compatible
+  - reg
   - memory-region
   - memory-region-names
-  - reg
+  - firmware-name
   - resets
   - reset-names
   - ap2cp-active-gpios
   - ap2cp-wakeup-gpios
+  - cp2ap-active-gpios
   - cp2ap-wakeup-gpios
 
 additionalProperties: false
@@ -111,31 +92,22 @@ examples:
   - |
     #include <dt-bindings/gpio/gpio.h>
 
-    pcie0: pcie@12100000 {
+    pcie {
         #address-cells = <3>;
         #size-cells = <2>;
-        device_type = "pci";
-        ranges = <0x82000000 0 0x14e00000  0x40000000  0 0x00ff0000>;
-        #reset-cells = <0>;
 
-        pcie@0,0 {
+        modem@0,0 {
+            compatible = "samsung,s5400-modem", "pci144d,a5a5";
             reg = <0x0 0x0 0x0 0x0 0x0>;
-            #address-cells = <3>;
-            #size-cells = <2>;
-            device_type = "pci";
-            ranges;
-
-            modem@0,0 {
-                compatible = "samsung,s5400-modem", "pci144d,a5a5";
-                reg = <0x0 0x0 0x0 0x0 0x0>;
-                memory-region = <&cp_rmem>, <&cp_msi_rmem>;
-                memory-region-names = "ipc", "msi";
-                firmware-name = "tegu/cp_pbl.bin";
-                resets = <&pcie0>, <&s5400_pmu>;
-                reset-names = "link", "modem";
-                ap2cp-active-gpios = <&gpp16 2 GPIO_ACTIVE_HIGH>;
-                ap2cp-wakeup-gpios = <&gpp16 0 GPIO_ACTIVE_HIGH>;
-                cp2ap-wakeup-gpios = <&gpa5 1 GPIO_ACTIVE_HIGH>;
-            };
+            memory-region = <&modem_ipc>, <&modem_msi>, <&modem_pktproc>;
+            memory-region-names = "ipc", "msi", "pktproc";
+            firmware-name = "google/s5400/modem.bin";
+            resets = <&pcie0>, <&modem_power>;
+            reset-names = "link", "modem";
+            ap2cp-active-gpios = <&gpp16 2 GPIO_ACTIVE_HIGH>;
+            ap2cp-wakeup-gpios = <&gpp16 0 GPIO_ACTIVE_HIGH>;
+            cp2ap-active-gpios = <&gpa5 2 GPIO_ACTIVE_HIGH>;
+            cp2ap-wakeup-gpios = <&gpa5 1 GPIO_ACTIVE_HIGH>;
+            partial-reset-gpios = <&gpp21 6 GPIO_ACTIVE_LOW>;
         };
     };
