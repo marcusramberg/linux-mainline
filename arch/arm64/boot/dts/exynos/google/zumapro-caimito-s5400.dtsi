@@ -92,25 +92,11 @@
 			compatible = "samsung,s5400-modem", "pci144d,a5a5";
 			reg = <0x0 0x0 0x0 0x0 0x0>;
 
-			/*
-			 * The GNSS receiver whose firmware this modem stages.
-			 * Its configuration block is filled in from that
-			 * node's properties during the codeload.
-			 */
-			samsung,gnss = <&gnss>;
 			memory-region = <&cp_rmem_reserved>,
 					<&cp_msi_rmem_reserved>,
 					<&cp_pktproc_rmem_reserved>;
 			memory-region-names = "ipc", "msi", "pktproc";
 
-			/*
-			 * The unmodified vendor CP image (ntn_modem/modem.bin);
-			 * the driver parses its TOC and stages the BOOT
-			 * section.  Keyed on the modem part (s5400), not the
-			 * board - komodo and caiman ship byte-identical
-			 * images.  Mirror the on-device modem partition layout
-			 * under /lib/firmware/google/s5400/.
-			 */
 			firmware-name = "google/s5400/modem/images/default/modem.bin";
 
 			resets = <&pcie_0>, <&s5400_pmu>;
@@ -119,52 +105,29 @@
 			ap2cp-active-gpios = <&gpp16 2 GPIO_ACTIVE_HIGH>;
 			ap2cp-wakeup-gpios = <&gpp16 0 GPIO_ACTIVE_HIGH>;
 			cp2ap-wakeup-gpios = <&gpa5 1 GPIO_ACTIVE_HIGH>;
-			/*
-			 * CP2AP_PHONE_ACTIVE (../fdt.dts
-			 * gpio_cp2ap_phone_active): high while the CP runs; a
-			 * falling edge after ONLINE means the CP crashed.
-			 */
 			cp2ap-active-gpios = <&gpa5 2 GPIO_ACTIVE_HIGH>;
-			/*
-			 * AP2CP_PARTIAL_RST_N (../fdt.dts
-			 * gpio_ap2cp_pmu_reset, gpp21-6): active-low
-			 * partial-reset request MAIN samples; the driver holds
-			 * it high (deasserted) or MAIN self-resets ~200 ms
-			 * after ONLINE.
-			 */
-			cp-partial-rst-gpios = <&gpp21 6 GPIO_ACTIVE_HIGH>;
+			partial-reset-gpios = <&gpp21 6 GPIO_ACTIVE_LOW>;
 		};
 	};
 };
 
 / {
 	reserved-memory {
-		/* CP IPC + boot-image staging (../fdt.dts cp_rmem) */
 		cp_rmem_reserved: cp-rmem@ea400000 {
 			reg = <0x0 0xea400000 0xc00000>;
 			no-map;
 		};
 
-		/* CP MSI status page (../fdt.dts cp_msi_rmem) */
 		cp_msi_rmem_reserved: cp-msi-rmem@f6200000 {
 			reg = <0x0 0xf6200000 0x1000>;
 			no-map;
 		};
 
-		/*
-		 * CP PKTPROC carveout (../fdt.dts cp_rmem_1).  The CP DMAs its
-		 * downlink packet-processor descriptor/buffer rings here; the AP
-		 * publishes the DL info region so MAIN can complete its runtime-IPC
-		 * bring-up (without a valid DL info region the pktproc-class CP never
-		 * arms its legacy FMT/RAW control rings).  CP-side aperture base is
-		 * pktproc_cp_base 0x20000000.
-		 */
 		cp_pktproc_rmem_reserved: cp-pktproc-rmem@e8000000 {
 			reg = <0x0 0xe8000000 0x2000000>;
 			no-map;
 		};
 	};
-
 };
 
 /*
@@ -187,34 +150,6 @@
 		reg = <0>;
 		spi-max-frequency = <3125000>;
 
-		/*
-		 * Receiver configuration, which the vendor keeps in
-		 * /vendor/etc/gnss/gps.cfg and its daemon writes into the
-		 * firmware's config block before staging it.  These are the
-		 * values every Pixel 9 shares; the RF path delays are antenna
-		 * calibration and each board states its own.
-		 */
-		samsung,rf-misc-ctrl = <0x80008001>;
-		samsung,aiding-configuration = <0x00020046>;
-		samsung,mems-data-configuration = <0x25>;
-		samsung,gnss-const-constraint = <0x60ff>;
-		samsung,feature-cfg-set = <0x401>;	/* SDL bypass, meas corr */
-		samsung,feature-cfg-clear = <0x2>;	/* MTPL */
-		samsung,ref-clk-control = <0x24>;
-		samsung,scheduling-enabled = <1>;
-		samsung,dcxo-crystal-type = <1>;
-		samsung,mailbox-disabled = <0>;
-		samsung,vdr-high-end-distance = <200>;
-		samsung,vdr-low-end-distance = <200>;
-		samsung,vdr-high-end-time = <20>;
-		samsung,vdr-low-end-time = <20>;
-		samsung,ubsan-opt = <2>;
-		samsung,ntn-option = <2>;
-		samsung,spi-option = <0>;
-		samsung,timemark-option = <1>;
-		samsung,hibernate-monitor-en = <1>;
-		samsung,custom-nav-options = <1>;
-		samsung,cn0-filter-mode = <1>;
 		/*
 		 * The receiver's own rails (L9S/L10S/L11S).  Consumed here so
 		 * the driver can raise them only while /dev/gnss0 is open;
