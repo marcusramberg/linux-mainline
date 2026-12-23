@@ -533,6 +533,19 @@ static void exynos_zuma_pcie_gen3(struct dw_pcie *pci);
 static int exynos_zuma_pcie_add_reset_controller(struct exynos_pcie *ep);
 static bool exynos_zuma_pcie_link_up(struct dw_pcie *pci);
 
+/*
+ * Wait for the longest the controller offers, 64 us, before asking for L1.
+ * With the default 8 us the link keeps dropping to L1 between the bursts of a
+ * transfer, and the time it takes to come back costs Wi-Fi throughput.
+ */
+static void exynos_zuma_pcie_set_l1_latency(struct dw_pcie *pci)
+{
+	u32 val = dw_pcie_readl_dbi(pci, PORT_AFAC);
+
+	val |= PORT_AFAC_L1_ELM;
+	dw_pcie_writel_dbi(pci, PORT_AFAC, val);
+}
+
 static int exynos_zuma_pcie_start_link(struct dw_pcie *pci)
 {
 	struct exynos_pcie *ep = to_exynos_pcie(pci);
@@ -579,17 +592,14 @@ static int exynos_zuma_pcie_start_link(struct dw_pcie *pci)
 	dw_pcie_writel_dbi(pci, PCIE_AUX_CLK_FREQ_OFF, PCIE_AUX_CLK_FREQ_26MHZ);
 
 	/*
-	 * Do not advertise ASPM L1 on this link. Reliable L1 exit on the
-	 * Synopsys PHY requires a CLKREQ#/LTR handshake that the endpoint
-	 * driver is expected to negotiate once the device is fully up; until
-	 * then the link cannot reliably leave L1 and config-space accesses
-	 * time out. Clear the root port's advertised L1 support so the PCI
-	 * core never enables ASPM L1 on this link.
+	 * The modem takes its whole link down when idle, so keep the PCI core
+	 * from enabling ASPM L1 there by not advertising it.
 	 */
 	exp_cap = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
 	val = dw_pcie_readl_dbi(pci, exp_cap + PCI_EXP_LNKCAP);
-	val &= ~PCI_EXP_LNKCAP_ASPM_L1;
-	if (!ep->cp_power)
+	if (ep->cp_power)
+		val &= ~PCI_EXP_LNKCAP_ASPM_L1;
+	else
 		/* Wi-Fi: advertise Gen3 in LNKCAP so the link may upshift */
 		val = (val & ~PCI_EXP_LNKCAP_SLS) | PCI_EXP_LNKCAP_SLS_8_0GB;
 	dw_pcie_writel_dbi(pci, exp_cap + PCI_EXP_LNKCAP, val);
@@ -597,6 +607,8 @@ static int exynos_zuma_pcie_start_link(struct dw_pcie *pci)
 		/* this PHY trains Gen3 without EQ phases 2/3 */
 		dw_pcie_writel_dbi(pci, PCIE_GEN3_RELATED, GEN3_EQ_OFF);
 	dw_pcie_dbi_ro_wr_dis(pci);
+
+	exynos_zuma_pcie_set_l1_latency(pci);
 
 	if (!ep->cp_power) {
 		/*
@@ -666,6 +678,7 @@ static enum dw_pcie_ltssm exynos_zuma_pcie_get_ltssm(struct dw_pcie *pci)
 static bool exynos_zuma_pcie_link_up(struct dw_pcie *pci)
 {
 	struct exynos_pcie *ep = to_exynos_pcie(pci);
+	enum dw_pcie_ltssm ltssm;
 
 	/*
 	 * A parked link has its PHY isolated, and the first ELBI access after
@@ -677,7 +690,13 @@ static bool exynos_zuma_pcie_link_up(struct dw_pcie *pci)
 	if (ep->cp_phy_off || ep->wifi_phy_off)
 		return false;
 
-	return exynos_zuma_pcie_get_ltssm(pci) == DW_PCIE_LTSSM_L0;
+	/*
+	 * An idle link sits in L1, and any access brings it back to L0 by way
+	 * of Recovery.
+	 */
+	ltssm = exynos_zuma_pcie_get_ltssm(pci);
+	return ltssm >= DW_PCIE_LTSSM_RCVRY_LOCK &&
+	       ltssm <= DW_PCIE_LTSSM_L1_IDLE;
 }
 
 static void exynos_zuma_pcie_stop_link(struct dw_pcie *pci)
@@ -1793,6 +1812,7 @@ int zumapro_pcie_wifi_link_up(struct device *rc_dev)
 		dw_pcie_writel_dbi(pci, PCIE_AUX_CLK_FREQ_OFF,
 				   PCIE_AUX_CLK_FREQ_26MHZ);
 		dw_pcie_dbi_ro_wr_dis(pci);
+		exynos_zuma_pcie_set_l1_latency(pci);
 
 		exynos_pcie_writel(pci->elbi_base, LTSSM_ENABLE,
 				   PCIE_ZUMA_APP_LTSSM_ENABLE);
