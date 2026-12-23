@@ -4802,16 +4802,6 @@
 			interrupts = <GIC_SPI 433 IRQ_TYPE_LEVEL_HIGH 0>;
 		};
 
-		/*
-		 * PCIe CH0 (HSI1) root complex + PHY for the Tensor modem
-		 * (Gen3 x2). Same google,zuma-pcie / google,zuma-pcie-phy
-		 * drivers as the CH1 WiFi link; num-lanes=2 selects the PHY's
-		 * two-lane sequences. The outbound window maps CPU 0x40000000
-		 * -> PCI 0x14e00000 (non-identity) so the CP doorbell BAR at
-		 * PCI 0x14e60000 is reachable at CPU 0x40060000; the soc@0
-		 * bus must translate CPU 0x40000000 (its ranges do). Kept
-		 * disabled at SoC level; the board enables it.
-		 */
 		pcie_0_phy: phy@12140000 {
 			compatible = "google,zuma-pcie-phy";
 			reg = <0x12140000 0x3000>,
@@ -4819,6 +4809,8 @@
 			      <0x12110000 0x5000>,
 			      <0x12130000 0xd000>;
 			reg-names = "phy", "pcs", "soc", "udbg";
+			clocks = <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN3_0_UDBG_APB_PCLK>,
+				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN3_0_PIPE_PAL_APB_PCLK>;
 			samsung,pmu-syscon = <&pmu_system_controller>;
 			samsung,pmu-offset = <0x3ec4>;
 			num-lanes = <2>;
@@ -4836,8 +4828,7 @@
 			#address-cells = <3>;
 			#size-cells = <2>;
 			#interrupt-cells = <1>;
-			/* link + baseband resets offered to the endpoint */
-			#reset-cells = <1>;
+			#reset-cells = <0>;
 			interrupt-map-mask = <0 0 0 0>;
 			interrupt-map = <0 0 0 0 &gic GIC_SPI 414 IRQ_TYPE_LEVEL_HIGH 0>;
 			device_type = "pci";
@@ -4849,15 +4840,10 @@
 				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN3_0_MSTR_ACLK>,
 				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN3_0_SLV_ACLK>,
 				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN3_0_DRIVER_APB_CLK>,
-				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN3_0_PHY_REFCLK_IN>,
-				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN3_0_UDBG_APB_PCLK>,
-				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN3_0_PIPE_PAL_APB_PCLK>;
+				 <&cmu_hsi1 CLK_GOUT_HSI1_PCIE_GEN3_0_PHY_REFCLK_IN>;
 			phys = <&pcie_0_phy>;
 			phy-names = "pcie-phy";
 			access-controllers = <&s2mpu_s0_hsi1>;
-			samsung,pmu-syscon = <&pmu_system_controller>;
-			samsung,pmu-offset = <0x3ec4>;
-			samsung,perst-delay-us = <15000>;
 			power-domains = <&pd_hsi1>;
 			status = "disabled";
 		};
@@ -4869,6 +4855,9 @@
 			      <0x13130000 0x5000>,
 			      <0x13150000 0xd000>;
 			reg-names = "phy", "pcs", "soc", "udbg";
+			clocks = <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3A_1_PHY_UDBG_I_APB_PCLK>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3A_1_PIPE_PAL_PCIE_I_APB_PCLK>,
+				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3A_1_PCIEPHY_X1_QCH_I_APB_PCLK>;
 			samsung,pmu-syscon = <&pmu_system_controller>;
 			samsung,pmu-offset = <0x3ec8>;
 			num-lanes = <1>;
@@ -4886,31 +4875,21 @@
 			#address-cells = <3>;
 			#size-cells = <2>;
 			#interrupt-cells = <1>;
-			/* link + baseband resets offered to the endpoint */
-			#reset-cells = <1>;
+			#reset-cells = <0>;
 			interrupt-map-mask = <0 0 0 0>;
 			interrupt-map = <0 0 0 0 &gic GIC_SPI 439 IRQ_TYPE_LEVEL_HIGH 0>;
 			device_type = "pci";
 			ranges = <0x82000000 0 0x60000000 0x60000000 0 0x00ff0000>;
 			bus-range = <0x00 0xff>;
 			num-lanes = <1>;
+			max-link-speed = <3>;
 			clocks = <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3A_1_DBI_ACLK_UG>,
 				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3A_1_MSTR_ACLK_UG>,
 				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3A_1_SLV_ACLK_UG>,
 				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3A_1_I_DRIVER_APB_CLK>,
-				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3B_1_DBI_ACLK_UG>,
-				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3B_1_MSTR_ACLK_UG>,
-				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3B_1_SLV_ACLK_UG>,
-				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3B_1_I_DRIVER_APB_CLK>,
-				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3A_1_PHY_UDBG_I_APB_PCLK>,
-				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3A_1_PIPE_PAL_PCIE_I_APB_PCLK>,
-				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3A_1_PCIEPHY_X1_QCH_I_APB_PCLK>,
 				 <&cmu_hsi2 CLK_GOUT_HSI2_PCIE_GEN3A_1_PHY_REFCLK_IN>;
 			phys = <&pcie_1_phy>;
 			phy-names = "pcie-phy";
-			samsung,pmu-syscon = <&pmu_system_controller>;
-			samsung,pmu-offset = <0x3ec8>;
-			samsung,perst-delay-us = <15000>;
 			status = "disabled";
 		};
 

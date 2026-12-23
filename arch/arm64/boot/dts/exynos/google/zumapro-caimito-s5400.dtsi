@@ -8,7 +8,6 @@
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/spmi/spmi.h>
-#include <dt-bindings/reset/google,zuma-pcie.h>
 
 / {
 	/*
@@ -23,7 +22,7 @@
 		sdata-gpios = <&gpa3 3 GPIO_ACTIVE_HIGH>;
 		delay-us = <10>;
 
-		cp_pmic: pmic@0 {
+		pmic@0 {
 			compatible = "google,cp-pmic-spmi";
 			reg = <0 SPMI_USID>;
 		};
@@ -34,33 +33,32 @@
 		};
 	};
 
-	/*
-	 * Exynos modem (CP) power/reset sequencer: owns the AP2CP rail GPIOs
-	 * (../fdt.dts gpio_ap2cp_*) and drives the CP PMIC + S5910 over SPMI.
-	 * The PCIe RC (&pcie_0) references it and delegates CP power/reset.
-	 * warm_reset_seq (0x675=0xa1, 0x67d=0xbe) and the S5910 on_seq are in
-	 * the driver.
-	 */
-	cp_power: cp-power {
-		compatible = "google,exynos-cp-power";
-		cp-pwr-gpios = <&gpp12 2 GPIO_ACTIVE_HIGH>;
-		cp-nreset-gpios = <&gpp12 3 GPIO_ACTIVE_HIGH>;
-		cp-pm-wrst-gpios = <&gpp8 3 GPIO_ACTIVE_HIGH>;
-		cp-wrst-gpios = <&gpp16 3 GPIO_ACTIVE_HIGH>;
-		cp-pda-active-gpios = <&gpp16 2 GPIO_ACTIVE_HIGH>;
-		cp-dump-noti-gpios = <&gpp16 1 GPIO_ACTIVE_HIGH>;
-		cp2ap-cp-wrst-gpios = <&gpa7 3 GPIO_ACTIVE_HIGH>;
-		google,cp-pmic = <&cp_pmic>;
-		google,cp-dcxo = <&cp_s5910>;
+	/* The modem runs from the battery, like its PMIC and clock buffer. */
+	s5400_vsys: regulator-s5400-vsys {
+		compatible = "regulator-fixed";
+		regulator-name = "s5400-vsys";
+		regulator-always-on;
+	};
+
+	s5400_pmu: s5400-pmu {
+		compatible = "samsung,s5400-pmu";
+		#reset-cells = <0>;
+		vsys-supply = <&s5400_vsys>;
+		enable-gpios = <&gpp12 2 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpp12 3 GPIO_ACTIVE_LOW>;
+		warm-reset-gpios = <&gpp16 3 GPIO_ACTIVE_LOW>;
+		pmic-reset-gpios = <&gpp8 3 GPIO_ACTIVE_HIGH>;
+		dump-gpios = <&gpp16 1 GPIO_ACTIVE_HIGH>;
+		samsung,clock-buffer = <&cp_s5910>;
+
+		port {
+			s5400_pmu_ep: endpoint {
+				remote-endpoint = <&pcie_0_port_ep>;
+			};
+		};
 	};
 };
 
-/*
- * Tensor modem (Exynos Modem 5400) on PCIe CH0 / HSI1. The AP2CP rail and
- * CP2AP wakeup lines match the vendor wiring in ../fdt.dts (gpio_ap2cp_*:
- * cp_pwr_on gpp12-2, cp_nreset_n gpp12-3, pm_wrst_n gpp8-3, cp_wrst_n
- * gpp16-3, wake_up gpp16-0, pda_active gpp16-2; cp2ap wake_up gpa5-1).
- */
 &pcie_0_phy {
 	status = "okay";
 };
@@ -69,32 +67,29 @@
 	status = "okay";
 	pinctrl-0 = <&pcie0_clkreq &pcie0_perst>;
 	pinctrl-names = "default";
-	reset-gpios = <&gph0 0 GPIO_ACTIVE_HIGH>;	/* PERST (gph0-0) */
-	/* AP2CP_WAKEUP: runtime PCIe link-request signal, owned by the RC. */
-	google,cp-wakeup-gpios = <&gpp16 0 GPIO_ACTIVE_HIGH>;
-	/* CP rails + CP PMIC/S5910 (SPMI) sequencing live in the cp-power node. */
-	google,cp-power = <&cp_power>;
+	reset-gpios = <&gph0 0 GPIO_ACTIVE_LOW>;
+	/* The modem reports its boot progress next to where it sends MSIs. */
+	memory-region = <&cp_msi_rmem_reserved>;
 
-	/*
-	 * The CP endpoint, described where it lives: devfn 0 behind the root
-	 * port.  The PCI core attaches this node to the enumerated device,
-	 * which is how the driver reaches the carveouts, the firmware name,
-	 * the sideband GPIOs and the controller's reset lines -- no phandle
-	 * back to the controller, and no scanning the bus for an ID.
-	 *
-	 * The root port is spelled out because a child bus takes its DT node
-	 * from the bridge above it; without a node for the port there is
-	 * nothing for the endpoint to be a child of.
-	 */
 	pcie@0,0 {
+		compatible = "pciclass,0604";
 		reg = <0x0 0x0 0x0 0x0 0x0>;
 		#address-cells = <3>;
 		#size-cells = <2>;
 		device_type = "pci";
 		ranges;
 
+		/* The modem takes the link down instead when it is idle. */
+		aspm-no-l1;
+
+		port {
+			pcie_0_port_ep: endpoint {
+				remote-endpoint = <&s5400_pmu_ep>;
+			};
+		};
+
 		modem@0,0 {
-			compatible = "samsung,s5400-modem";
+			compatible = "samsung,s5400-modem", "pci144d,a5a5";
 			reg = <0x0 0x0 0x0 0x0 0x0>;
 
 			/*
@@ -118,21 +113,11 @@
 			 */
 			firmware-name = "google/s5400/modem/images/default/modem.bin";
 
-			/*
-			 * The CP's bootloader drops the PCIe link part way
-			 * through its boot and re-requests it over
-			 * CP2AP_WAKEUP, so the park and the retrain are driven
-			 * as the two halves of one reset with a wait in
-			 * between.  The two baseband resets are pulses: a cold
-			 * power cycle to put a crashed CP back in its boot
-			 * ROM, and a warm one that latches dump-notify so it
-			 * comes back running its minidump agent.
-			 */
-			resets = <&pcie_0 ZUMA_PCIE_RESET_LINK>,
-				 <&pcie_0 ZUMA_PCIE_RESET_CP_COLD>,
-				 <&pcie_0 ZUMA_PCIE_RESET_CP_DUMP>;
-			reset-names = "link", "cp-cold", "cp-dump";
+			resets = <&pcie_0>, <&s5400_pmu>;
+			reset-names = "link", "modem";
 
+			ap2cp-active-gpios = <&gpp16 2 GPIO_ACTIVE_HIGH>;
+			ap2cp-wakeup-gpios = <&gpp16 0 GPIO_ACTIVE_HIGH>;
 			cp2ap-wakeup-gpios = <&gpa5 1 GPIO_ACTIVE_HIGH>;
 			/*
 			 * CP2AP_PHONE_ACTIVE (../fdt.dts

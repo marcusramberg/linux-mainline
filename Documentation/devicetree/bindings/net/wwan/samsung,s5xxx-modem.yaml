@@ -22,9 +22,11 @@ description: >
 
 properties:
   compatible:
-    enum:
-      - samsung,s5300-modem
-      - samsung,s5400-modem
+    items:
+      - enum:
+          - samsung,s5300-modem
+          - samsung,s5400-modem
+      - const: pci144d,a5a5
 
   reg:
     maxItems: 1
@@ -54,16 +56,20 @@ properties:
       - description: The PCIe link. The CP bootloader drops the link part way
           through its boot and re-requests it over CP2AP_WAKEUP, so asserting
           and deasserting are driven separately with a wait in between.
-      - description: Cold power cycle of the CP, so a crashed or self-reset
-          baseband is back in its boot ROM.
-      - description: Warm reset of the CP with its dump-notify line latched, so
-          it comes back running its minidump agent.
+      - description: Power cycle of the modem.
 
   reset-names:
     items:
       - const: link
-      - const: cp-cold
-      - const: cp-dump
+      - const: modem
+
+  ap2cp-active-gpios:
+    maxItems: 1
+    description: AP2CP_PDA_ACTIVE; high while the AP is not asleep.
+
+  ap2cp-wakeup-gpios:
+    maxItems: 1
+    description: AP2CP_WAKEUP; high while the AP needs the PCIe link.
 
   cp2ap-wakeup-gpios:
     maxItems: 1
@@ -95,6 +101,8 @@ required:
   - reg
   - resets
   - reset-names
+  - ap2cp-active-gpios
+  - ap2cp-wakeup-gpios
   - cp2ap-wakeup-gpios
 
 additionalProperties: false
@@ -102,14 +110,13 @@ additionalProperties: false
 examples:
   - |
     #include <dt-bindings/gpio/gpio.h>
-    #include <dt-bindings/reset/google,zuma-pcie.h>
 
     pcie0: pcie@12100000 {
         #address-cells = <3>;
         #size-cells = <2>;
         device_type = "pci";
         ranges = <0x82000000 0 0x14e00000  0x40000000  0 0x00ff0000>;
-        #reset-cells = <1>;
+        #reset-cells = <0>;
 
         pcie@0,0 {
             reg = <0x0 0x0 0x0 0x0 0x0>;
@@ -119,15 +126,15 @@ examples:
             ranges;
 
             modem@0,0 {
-                compatible = "samsung,s5400-modem";
+                compatible = "samsung,s5400-modem", "pci144d,a5a5";
                 reg = <0x0 0x0 0x0 0x0 0x0>;
                 memory-region = <&cp_rmem>, <&cp_msi_rmem>;
                 memory-region-names = "ipc", "msi";
                 firmware-name = "tegu/cp_pbl.bin";
-                resets = <&pcie0 ZUMA_PCIE_RESET_LINK>,
-                         <&pcie0 ZUMA_PCIE_RESET_CP_COLD>,
-                         <&pcie0 ZUMA_PCIE_RESET_CP_DUMP>;
-                reset-names = "link", "cp-cold", "cp-dump";
+                resets = <&pcie0>, <&s5400_pmu>;
+                reset-names = "link", "modem";
+                ap2cp-active-gpios = <&gpp16 2 GPIO_ACTIVE_HIGH>;
+                ap2cp-wakeup-gpios = <&gpp16 0 GPIO_ACTIVE_HIGH>;
                 cp2ap-wakeup-gpios = <&gpa5 1 GPIO_ACTIVE_HIGH>;
             };
         };

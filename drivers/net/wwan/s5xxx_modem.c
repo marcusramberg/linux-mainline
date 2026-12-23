@@ -48,7 +48,6 @@
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/pci.h>
-#include <linux/pcie-zumapro.h>
 #include <linux/pm_wakeirq.h>
 #include <linux/suspend.h>
 #include <linux/reset.h>
@@ -90,11 +89,7 @@
 #define S5XXX_MSI_DB_RECEIVED		0x3c
 #define S5XXX_MSI_BOOT_SIZE		0x40
 
-/*
- * The mask ROM only tolerates MME=2 (exactly four vectors); MAIN raises
- * INIT_START on MSI message-data base 4, so the RC reserves vectors 0-3 first
- * (zumapro_pcie_reserve_msi_base) and the modem's four land at base 4.
- */
+/* The mask ROM does not tolerate a larger Multiple Message Enable than this. */
 #define S5XXX_MSI_VECTORS		4
 
 /*
@@ -735,18 +730,17 @@ struct s5xxx_oem_ch {
 struct s5xxx_modem {
 	const struct s5xxx_variant *var;
 	struct device		*dev;
-	struct device		*rc_dev;
 	/*
-	 * Link and baseband resets the root complex offers.  The CP's
-	 * bootloader drops the link part way through its boot and waits for
-	 * the AP to bring it back, so the park and the retrain are separate
-	 * halves of one reset with a CP2AP_WAKEUP wait in between.
+	 * The CP's bootloader drops the link part way through its boot and
+	 * waits for the AP to bring it back, so link_rst is asserted and
+	 * deasserted with a CP2AP_WAKEUP wait in between.
 	 */
 	struct reset_control	*link_rst;
-	struct reset_control	*cp_cold_rst;
-	struct reset_control	*cp_dump_rst;
+	struct reset_control	*cp_rst;
 	struct pci_dev		*pdev;
 	struct gpio_desc	*cp2ap_wakeup;
+	struct gpio_desc	*ap2cp_wakeup;	/* the AP wants the link */
+	struct gpio_desc	*ap2cp_active;	/* the AP is not asleep */
 	struct gpio_desc	*cp_active;	/* CP2AP_PHONE_ACTIVE (crash detect) */
 	struct gpio_desc	*cp_partial_rst; /* AP2CP_PARTIAL_RST_N (drive high) */
 
@@ -965,6 +959,38 @@ static const char *s5xxx_fw_path(struct s5xxx_modem *sm, char *buf,
 
 
 
+/* The CP takes part in the link only while AP2CP_WAKEUP is high. */
+static int s5xxx_link_down(struct s5xxx_modem *sm)
+{
+	gpiod_set_value_cansleep(sm->ap2cp_wakeup, 0);
+	fsleep(5000);
+
+	return reset_control_assert(sm->link_rst);
+}
+
+static int s5xxx_link_up(struct s5xxx_modem *sm)
+{
+	gpiod_set_value_cansleep(sm->ap2cp_wakeup, 1);
+
+	return reset_control_deassert(sm->link_rst);
+}
+
+/* The link has to be down when the CP goes away, or accesses to it fault. */
+static int s5xxx_reset_cp(struct s5xxx_modem *sm)
+{
+	int ret;
+
+	ret = s5xxx_link_down(sm);
+	if (ret)
+		return ret;
+
+	ret = reset_control_reset(sm->cp_rst);
+	if (ret)
+		return ret;
+
+	return s5xxx_link_up(sm);
+}
+
 static void s5xxx_restore_ep_cfg(struct s5xxx_modem *sm)
 {
 	if (sm->pdev_cfg)
@@ -1112,16 +1138,14 @@ static void s5xxx_send_ipc_irq(struct s5xxx_modem *sm, u32 val)
 		 * edge drives s5xxx_pm_work(), which relinks and flushes the reserved
 		 * doorbell -- exactly the CP-initiated wake path.
 		 */
-		zumapro_pcie_modem_wake(sm->rc_dev);
+		gpiod_set_value(sm->ap2cp_wakeup, 1);
 	}
 }
 
 /*
  * Restore the endpoint config the boot bounce established (D0, forced doorbell
  * BAR0, open root-port memory window, MSI target) after a runtime relink -- the
- * same restore s5xxx_boot_work() runs after the boot-phase bounce, since
- * modem_link_up()'s host_init re-runs dw_pcie_setup_rc and resets the RC MSI
- * address.  MAIN rebuilds its own inbound doorbell decode on its link-up ISR;
+ * same restore s5xxx_boot_work() runs after the boot-phase bounce.  MAIN rebuilds its own inbound doorbell decode on its link-up ISR;
  * this repairs the AP-side outbound routing the PERST cycle reset.
  */
 static void s5xxx_relink_restore(struct s5xxx_modem *sm)
@@ -1129,7 +1153,6 @@ static void s5xxx_relink_restore(struct s5xxx_modem *sm)
 	pci_set_power_state(sm->pdev, PCI_D0);
 	s5xxx_restore_ep_cfg(sm);
 	pci_set_master(sm->pdev);
-	zumapro_pcie_set_msi_target(sm->rc_dev, sm->msi_phys);
 	s5xxx_restore_bridge_cfg(sm);
 	s5xxx_verify_msi_target(sm);
 }
@@ -1270,7 +1293,7 @@ static void s5xxx_pm_work(struct work_struct *work)
 	if (want_up && !sm->link_up &&
 	    sm->relink_failures < S5XXX_RELINK_FAIL_LIMIT &&
 	    gpiod_get_value_cansleep(sm->cp2ap_wakeup)) {
-		if (reset_control_deassert(sm->link_rst) == 0) {
+		if (s5xxx_link_up(sm) == 0) {
 			s5xxx_relink_restore(sm);
 			spin_lock_irqsave(&sm->lock, flags);
 			sm->link_up = true;
@@ -1365,7 +1388,7 @@ static void s5xxx_pm_work(struct work_struct *work)
 			spin_unlock_irqrestore(&sm->lock, flags);
 
 			if (park) {
-				reset_control_assert(sm->link_rst);
+				s5xxx_link_down(sm);
 				dev_dbg(sm->dev, "CP sleep: link down (parked)\n");
 			} else {
 				mod_delayed_work(sm->pm_wq, &sm->pm_work,
@@ -1392,7 +1415,7 @@ static void s5xxx_pm_work(struct work_struct *work)
 		 */
 		sm->link_up = false;
 		spin_unlock_irqrestore(&sm->lock, flags);
-		zumapro_pcie_modem_wake(sm->rc_dev);
+		gpiod_set_value(sm->ap2cp_wakeup, 1);
 	} else {
 		spin_unlock_irqrestore(&sm->lock, flags);
 	}
@@ -4973,7 +4996,7 @@ static int s5xxx_boot_bootloader(struct s5xxx_modem *sm)
 		 * retry the download once.
 		 */
 		dev_warn(sm->dev, "boot wedged; escalating to a CP power cycle\n");
-		ret = reset_control_reset(sm->cp_cold_rst);
+		ret = s5xxx_reset_cp(sm);
 		if (ret) {
 			dev_err(sm->dev, "post-power-cycle relink failed: %d\n",
 				ret);
@@ -4995,183 +5018,8 @@ static int s5xxx_boot_bootloader(struct s5xxx_modem *sm)
 		s5xxx_restore_ep_cfg(sm);
 		pci_set_master(pdev);
 		s5xxx_restore_bridge_cfg(sm);
-		zumapro_pcie_set_msi_target(sm->rc_dev, sm->msi_phys);
 		s5xxx_verify_msi_target(sm);
 	}
-}
-
-/*
- * Dump-boot the CP and print the crash reason.
- *
- * The CP's crash record lives at IPC+0x400000 but is ENCODED, so reading it
- * after a crash yields high-entropy noise.  Resetting with AP2CP_DUMP_NOTI
- * latched makes the ROM start its minidump agent instead of a normal boot; the
- * agent rewrites that record in place as an ASCII SRINFO/JSON blob naming the
- * assert.  So: dump-reset, re-run the PBL download to get the agent running,
- * then read what it left behind.  Only the bootloader stage runs -- no MAIN, no
- * re-link -- which is why this leaves the modem down until the next rebind.
- *
- * Deliberately manual (debugfs), not wired to the crash IRQ: an automatic
- * dump-boot on every crash would fight the normal boot path for the link.
- */
-#define S5XXX_SRINFO_DUMP_MAX	2048
-
-static void s5xxx_link_diag(struct s5xxx_modem *sm, const char *tag)
-{
-	u32 lnkcap = 0;
-	u16 lnksta = 0, lnkctl2 = 0;
-
-	/*
-	 * EP-side config space over the live link: what the PBL left the CP
-	 * endpoint advertising/targeting.  Read at the two dump-boot moments that
-	 * differ -- right after the dump warm-reset (link trains) vs right after
-	 * the PBL reaches boot_stage DONE (link then refuses to retrain) -- so the
-	 * prime suspect (the EP reconfiguring its own width/speed during the PBL
-	 * run) can be diffed straight from the endpoint.  Module-only (sm->pdev),
-	 * so it stays hot-swappable; RC-side LTSSM is already logged by the relink
-	 * attempts and reads L0 at both trained moments anyway.
-	 */
-	pcie_capability_read_dword(sm->pdev, PCI_EXP_LNKCAP, &lnkcap);
-	pcie_capability_read_word(sm->pdev, PCI_EXP_LNKSTA, &lnksta);
-	pcie_capability_read_word(sm->pdev, PCI_EXP_LNKCTL2, &lnkctl2);
-	dev_info(sm->dev,
-		 "link_diag[%s]: EP LNKSTA %#x (CLS %u NLW %u) LNKCAP %#x (SLS %u MLW %u) LNKCTL2 %#x\n",
-		 tag, lnksta, lnksta & PCI_EXP_LNKSTA_CLS,
-		 (lnksta & PCI_EXP_LNKSTA_NLW) >> PCI_EXP_LNKSTA_NLW_SHIFT,
-		 lnkcap, lnkcap & PCI_EXP_LNKCAP_SLS,
-		 (lnkcap & PCI_EXP_LNKCAP_MLW) >> 4, lnkctl2);
-}
-
-static int s5xxx_dump_boot(struct s5xxx_modem *sm)
-{
-	const char *fw_name;
-	u8 *buf;
-	int ret, i;
-
-	/* A reset is what earns the CP another relink budget. */
-	sm->relink_failures = 0;
-
-	if (sm->pbl)
-		return -EBUSY;			/* a boot is already in flight */
-
-	if (of_property_read_string(sm->dev->of_node, "firmware-name", &fw_name))
-		fw_name = "tegu/cp_pbl.bin";
-	ret = request_firmware(&sm->pbl, fw_name, sm->dev);
-	if (ret) {
-		dev_err(sm->dev, "dump boot: no %s: %d\n", fw_name, ret);
-		return ret;
-	}
-	s5xxx_find_boot(sm);
-
-	/*
-	 * Quiesce runtime PM first (downstream start_dump_boot(): "do not handle
-	 * cp2ap_wakeup irq during dump process").  Left armed, the wakeup IRQ
-	 * races the dump boot for the link: pm_work relinks behind our back while
-	 * the CP is still bringing its own PHY up, which parks the LTSSM in
-	 * Polling and every retrain then fails with -110.
-	 */
-	mutex_lock(&sm->pcie_onoff_lock);
-	if (sm->pm_armed) {
-		disable_irq(sm->cp2ap_irq);
-		sm->pm_armed = false;
-	}
-	mutex_unlock(&sm->pcie_onoff_lock);
-	cancel_delayed_work_sync(&sm->pm_work);
-	sm->link_up = true;
-
-	dev_info(sm->dev, "dump boot: resetting the CP into minidump mode\n");
-	ret = reset_control_reset(sm->cp_dump_rst);
-	if (ret) {
-		dev_err(sm->dev, "dump boot: reset/relink failed: %d\n", ret);
-		goto out;
-	}
-	s5xxx_restore_ep_cfg(sm);
-	pci_set_master(sm->pdev);
-	s5xxx_restore_bridge_cfg(sm);
-	zumapro_pcie_set_msi_target(sm->rc_dev, sm->msi_phys);
-	s5xxx_link_diag(sm, "after-dump-reset");
-
-	ret = s5xxx_boot_bootloader(sm);
-	if (ret) {
-		dev_err(sm->dev, "dump boot: bootloader did not come up: %d\n",
-			ret);
-		goto out;
-	}
-	s5xxx_link_diag(sm, "after-pbl-done");
-	/*
-	 * Bounce the PCIe link exactly as cpif start_dump_boot() does once the
-	 * dump PBL reaches boot_stage DONE: poweroff -> wait CP2AP_WAKEUP ->
-	 * poweron (s5100_poweroff_pcie / check_cp_status(false) /
-	 * s5100_poweron_pcie in modem_ctrl_s5100.c).  The srinfo-decoding minidump
-	 * agent runs in the stage the CP loads only AFTER this bounce, which is
-	 * why the earlier no-bounce dump reached the PBL (srinfo head 03->09) but
-	 * never decoded.  cpif source proves the dump-mode CP DOES re-request the
-	 * link via CP2AP_WAKEUP -- but only after the AP powers the link down
-	 * first (check_cp_status polls CP2AP_WAKEUP *after* poweroff); the earlier
-	 * failed attempt waited without that ordering.  Reuse the proven
-	 * normal-boot bounce primitives.
-	 *
-	 * Unlike the normal boot, do NOT ring LINK_ACK afterwards: cpif skips the
-	 * link-ack doorbell while phone_state == CRASH_EXIT so the CP runs its
-	 * minidump path instead of proceeding to MAIN (which would clobber the
-	 * crash record).  A failed relink leaves the modem down (recoverable by
-	 * rebind); with no LINK_ACK and a single attempt it cannot wedge the SoC.
-	 */
-	if (pci_set_power_state(sm->pdev, PCI_D3hot))
-		dev_warn(sm->dev, "dump boot: could not D3hot before the bounce\n");
-	dev_info(sm->dev,
-		 "dump boot: PBL up (CP2AP_WAKEUP=%d); bouncing the link for the minidump agent\n",
-		 gpiod_get_value_cansleep(sm->cp2ap_wakeup));
-	ret = reset_control_assert(sm->link_rst);
-	if (ret)
-		goto out;
-	ret = s5xxx_poll_cp_wakeup(sm);
-	if (ret)
-		goto out;
-	ret = reset_control_deassert(sm->link_rst);
-	if (ret) {
-		dev_err(sm->dev, "dump boot: link re-establishment failed: %d\n",
-			ret);
-		goto out;
-	}
-	pci_set_power_state(sm->pdev, PCI_D0);
-	s5xxx_restore_ep_cfg(sm);
-	pci_set_master(sm->pdev);
-	zumapro_pcie_set_msi_target(sm->rc_dev, sm->msi_phys);
-	s5xxx_restore_bridge_cfg(sm);
-	s5xxx_verify_msi_target(sm);
-
-	buf = kmalloc(S5XXX_SRINFO_DUMP_MAX, GFP_KERNEL);
-	if (!buf) {
-		ret = -ENOMEM;
-		goto out;
-	}
-
-	/* Poll for the decoded record for up to 30 s (60 x 500 ms). */
-	for (i = 0; i < 60; i++) {
-		memcpy_fromio(buf, sm->ipc + S5XXX_IPC_SRINFO_OFFSET, 8);
-		if (!memcmp(buf, "SRINFO", 6)) {
-			dev_info(sm->dev,
-				 "dump boot: SRINFO magic after %d ms\n",
-				 i * 500);
-			break;
-		}
-		msleep(500);
-	}
-	if (i == 60)
-		dev_info(sm->dev,
-			 "dump boot: no SRINFO magic after 30 s (head follows)\n");
-
-	memcpy_fromio(buf, sm->ipc + S5XXX_IPC_SRINFO_OFFSET,
-		      S5XXX_SRINFO_DUMP_MAX);
-	dev_info(sm->dev, "dump boot: srinfo record follows\n");
-	print_hex_dump(KERN_INFO, "s5xxx srinfo: ", DUMP_PREFIX_OFFSET, 16, 1,
-		       buf, S5XXX_SRINFO_DUMP_MAX, true);
-	kfree(buf);
-out:
-	release_firmware(sm->pbl);
-	sm->pbl = NULL;
-	return ret;
 }
 
 /*
@@ -5451,54 +5299,6 @@ static const struct file_operations s5xxx_bootlog_fops = {
 };
 
 /*
- * The whole srinfo region, raw, so it can be pulled off and searched without a
- * kernel build per hypothesis: the minidump agent's decoded record carries an
- * 8-byte magic somewhere in these 3 MB and is not necessarily at offset 0.
- */
-static ssize_t s5xxx_srinfo_read(struct file *file, char __user *ubuf,
-				 size_t count, loff_t *ppos)
-{
-	struct s5xxx_modem *sm = file->private_data;
-	size_t max = min_t(size_t, S5XXX_IPC_SRINFO_SIZE,
-			   sm->ipc_size - S5XXX_IPC_SRINFO_OFFSET);
-	ssize_t ret;
-	void *buf;
-
-	if (*ppos >= max)
-		return 0;
-	count = min_t(size_t, count, max - *ppos);
-	count = min_t(size_t, count, SZ_64K);
-
-	buf = kmalloc(count, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-	memcpy_fromio(buf, sm->ipc + S5XXX_IPC_SRINFO_OFFSET + *ppos, count);
-	ret = simple_read_from_buffer(ubuf, count, &(loff_t){ 0 }, buf, count);
-	if (ret > 0)
-		*ppos += ret;
-	kfree(buf);
-	return ret;
-}
-
-static const struct file_operations s5xxx_srinfo_fops = {
-	.owner	= THIS_MODULE,
-	.open	= simple_open,
-	.read	= s5xxx_srinfo_read,
-	.llseek	= default_llseek,
-};
-
-static int s5xxx_dump_boot_set(void *data, u64 val)
-{
-	struct s5xxx_modem *sm = data;
-
-	if (!val)
-		return 0;
-	return s5xxx_dump_boot(sm);
-}
-DEFINE_DEBUGFS_ATTRIBUTE(s5xxx_dump_boot_fops, NULL, s5xxx_dump_boot_set,
-			 "%llu\n");
-
-/*
  * Send the INIT_END the PHONE_START handler deferred, once the control ports
  * exist and, if user space is quick enough, once one of them has a reader.
  * See S5XXX_LISTENER_TIMEOUT for why the wait is short and why expiring is
@@ -5542,13 +5342,13 @@ static void s5xxx_boot_work(struct work_struct *work)
 	 */
 	if (pci_set_power_state(pdev, PCI_D3hot))
 		dev_warn(sm->dev, "could not D3hot the CP before the re-link\n");
-	ret = reset_control_assert(sm->link_rst);
+	ret = s5xxx_link_down(sm);
 	if (ret)
 		goto out_fw;
 	ret = s5xxx_poll_cp_wakeup(sm);
 	if (ret)
 		goto out_fw;
-	ret = reset_control_deassert(sm->link_rst);
+	ret = s5xxx_link_up(sm);
 	if (ret) {
 		dev_err(sm->dev, "link re-establishment failed: %d\n", ret);
 		goto out_fw;
@@ -5557,16 +5357,6 @@ static void s5xxx_boot_work(struct work_struct *work)
 	s5xxx_restore_ep_cfg(sm);
 	pci_set_master(pdev);
 
-	/*
-	 * link_up()'s host_init re-ran dw_pcie_setup_rc, which reset the RC's MSI
-	 * receive address back to its default page.  Re-drive it to the modem MSI
-	 * carveout (vendor pcie_set_msi_ctrl_addr(), called right after
-	 * pcie_poweron) so the CP's INIT_START MSI lands where we can see it --
-	 * without this the CP drains the ring but its INIT_START notification is
-	 * delivered to the wrong address and the handshake never completes.  Then
-	 * re-open the bridge window and re-arm the endpoint-side MSI target.
-	 */
-	zumapro_pcie_set_msi_target(sm->rc_dev, sm->msi_phys);
 	s5xxx_restore_bridge_cfg(sm);
 	s5xxx_verify_msi_target(sm);
 
@@ -5724,7 +5514,6 @@ static int s5xxx_map_region(struct s5xxx_modem *sm, const char *name,
 static int s5xxx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
 	struct device *dev = &pdev->dev;
-	struct pci_host_bridge *bridge;
 	struct s5xxx_modem *sm;
 	const char *fw_name;
 	u16 cmd;
@@ -5839,17 +5628,6 @@ static int s5xxx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	pci_set_drvdata(pdev, sm);
 
 	/*
-	 * The handful of root-complex hooks left take the controller's device.
-	 * It is the host bridge's parent, so there is no phandle to follow and
-	 * no question of whether it is bound: this driver only runs at all
-	 * because that controller enumerated the endpoint.
-	 */
-	bridge = pci_find_host_bridge(pdev->bus);
-	if (!bridge || !bridge->dev.parent)
-		return dev_err_probe(dev, -ENODEV, "no host bridge\n");
-	sm->rc_dev = bridge->dev.parent;
-
-	/*
 	 * The root port forwards everything the AP and the audio coprocessor
 	 * send to this device, and a relink's controller reset drops its
 	 * config.  Keep a copy of the state the core set up so each bounce can
@@ -5871,30 +5649,32 @@ static int s5xxx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	pci_save_state(pdev);
 	pci_save_state(sm->bridge);
 
-	/*
-	 * The root complex publishes these once its host is up, so asking for
-	 * them is also how this driver waits for a controller that can carry
-	 * the CP's mid-boot relink.
-	 */
 	sm->link_rst = devm_reset_control_get_exclusive(dev, "link");
 	if (IS_ERR(sm->link_rst)) {
 		ret = dev_err_probe(dev, PTR_ERR(sm->link_rst),
 				    "no link reset\n");
 		goto err_out;
 	}
-	sm->cp_cold_rst = devm_reset_control_get_exclusive(dev, "cp-cold");
-	if (IS_ERR(sm->cp_cold_rst)) {
-		ret = dev_err_probe(dev, PTR_ERR(sm->cp_cold_rst),
-				    "no CP cold reset\n");
-		goto err_out;
-	}
-	sm->cp_dump_rst = devm_reset_control_get_exclusive(dev, "cp-dump");
-	if (IS_ERR(sm->cp_dump_rst)) {
-		ret = dev_err_probe(dev, PTR_ERR(sm->cp_dump_rst),
-				    "no CP dump reset\n");
+	sm->cp_rst = devm_reset_control_get_exclusive(dev, "modem");
+	if (IS_ERR(sm->cp_rst)) {
+		ret = dev_err_probe(dev, PTR_ERR(sm->cp_rst),
+				    "no modem reset\n");
 		goto err_out;
 	}
 
+	sm->ap2cp_wakeup = devm_gpiod_get(dev, "ap2cp-wakeup", GPIOD_OUT_LOW);
+	if (IS_ERR(sm->ap2cp_wakeup)) {
+		ret = dev_err_probe(dev, PTR_ERR(sm->ap2cp_wakeup),
+				    "failed to get AP2CP_WAKEUP\n");
+		goto err_out;
+	}
+
+	sm->ap2cp_active = devm_gpiod_get(dev, "ap2cp-active", GPIOD_OUT_HIGH);
+	if (IS_ERR(sm->ap2cp_active)) {
+		ret = dev_err_probe(dev, PTR_ERR(sm->ap2cp_active),
+				    "failed to get AP2CP_PDA_ACTIVE\n");
+		goto err_out;
+	}
 
 	sm->cp2ap_wakeup = devm_gpiod_get(dev, "cp2ap-wakeup", GPIOD_IN);
 	if (IS_ERR(sm->cp2ap_wakeup)) {
@@ -5969,7 +5749,7 @@ static int s5xxx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 * boot ROM, not a live endpoint).  The power cycle includes the relink,
 	 * so there is no separate warm reset here.
 	 */
-	ret = reset_control_reset(sm->cp_cold_rst);
+	ret = s5xxx_reset_cp(sm);
 	if (ret)
 		dev_warn(dev, "CP power cycle: no link (%d); continuing\n", ret);
 
@@ -5991,11 +5771,6 @@ static int s5xxx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	 */
 	pci_disable_link_state(sm->pdev, PCIE_LINK_STATE_L0S |
 			       PCIE_LINK_STATE_L1 | PCIE_LINK_STATE_CLKPM);
-
-	/* Before MSI allocation: the EP capability must carry the carveout. */
-	ret = zumapro_pcie_set_msi_target(sm->rc_dev, sm->msi_phys);
-	if (ret)
-		goto err_fw;
 
 	ret = s5xxx_setup_doorbell(sm);
 	if (ret)
@@ -6043,28 +5818,7 @@ static int s5xxx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 			sm->pdev->msi_cap = S5XXX_ROM_MSI_CAP;
 	}
 
-	/*
-	 * Reserve the RC's own MSI vectors 0-3 so the modem's four vectors land
-	 * at data base 4 (MME=2): MAIN raises INIT_START (and every MAIN-phase
-	 * interrupt) on MSI message 4, which then lands on the endpoint's vector
-	 * 0 where s5xxx_irq_handler() sees it.  Without this the CP drains the
-	 * whole download but its INIT_START MSI is unrepresentable and the
-	 * handshake never completes.
-	 */
-	ret = zumapro_pcie_reserve_msi_base(sm->rc_dev, S5XXX_MSI_VECTORS);
-	if (ret) {
-		dev_err(dev, "reserving MSI base failed: %d\n", ret);
-		goto err_disable;
-	}
-
-	/*
-	 * Request up to four vectors, but this mask ROM only advertises MMC=0
-	 * (one vector capable), so we get exactly one -- and with vectors 0-3
-	 * reserved above, that single vector lands at MSI message-data base 4,
-	 * which is where MAIN raises INIT_START (and the ROM its boot acks).
-	 * That is all bring-up needs; the TX/pktproc vectors come with the data
-	 * path.  request_irq() below is on the first (only) allocated vector.
-	 */
+	/* The mask ROM may only support one, which carries all but flow control. */
 	ret = pci_alloc_irq_vectors(sm->pdev, 1, S5XXX_MSI_VECTORS,
 				    PCI_IRQ_MSI);
 	if (ret < 0) {
@@ -6073,7 +5827,7 @@ static int s5xxx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto err_disable;
 	}
 	sm->nvec = ret;
-	dev_info(dev, "%d MSI vector(s) (reserved base 4)\n", ret);
+	dev_dbg(dev, "%d MSI vector(s)\n", ret);
 
 	/*
 	 * Wipe the stale control words BEFORE the MSI handler goes live.  The
@@ -6186,10 +5940,7 @@ static int s5xxx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 
 	sm->dbgfs = debugfs_create_dir("s5xxx-modem", NULL);
-	debugfs_create_file("dump_boot", 0200, sm->dbgfs, sm,
-			    &s5xxx_dump_boot_fops);
 	debugfs_create_file("bootlog", 0400, sm->dbgfs, sm, &s5xxx_bootlog_fops);
-	debugfs_create_file("srinfo", 0400, sm->dbgfs, sm, &s5xxx_srinfo_fops);
 	debugfs_create_file("capture", 0600, sm->dbgfs, sm, &s5xxx_capture_fops);
 	debugfs_create_file("sitdump", 0400, sm->dbgfs, sm, &s5xxx_sitdump_fops);
 	debugfs_create_file("rings", 0400, sm->dbgfs, sm, &s5xxx_rings_fops);
@@ -6273,11 +6024,16 @@ static void s5xxx_remove(struct pci_dev *pdev)
 	for (i = 0; i < S5XXX_OEM_PORTS; i++)
 		s5xxx_fmt_rx_reset(sm->oem[i].rx);
 	release_firmware(sm->pbl);
+
+	/* Leave the modem in its boot ROM with the link up, as it was found */
+	if (!s5xxx_reset_cp(sm)) {
+		s5xxx_restore_bridge_cfg(sm);
+		s5xxx_restore_ep_cfg(sm);
+	}
 	kfree(sm->pdev_cfg);
 	kfree(sm->bridge_cfg);
 	pci_free_irq_vectors(sm->pdev);
 	pci_disable_device(sm->pdev);
-	put_device(sm->rc_dev);
 }
 
 /*
@@ -6323,7 +6079,7 @@ static int s5xxx_park_for_sleep(struct s5xxx_modem *sm)
 	spin_unlock_irqrestore(&sm->lock, flags);
 
 	if (park)
-		reset_control_assert(sm->link_rst);
+		s5xxx_link_down(sm);
 	else
 		ret = -EBUSY;	/* an AP->CP frame is still in flight */
 out:
@@ -6395,18 +6151,18 @@ static int s5xxx_suspend_noirq(struct device *dev)
 	struct s5xxx_modem *sm = dev_get_drvdata(dev);
 
 	s5xxx_publish_kernel_time(sm);
-	return zumapro_pcie_modem_set_ap_active(sm->rc_dev, false);
+	gpiod_set_value(sm->ap2cp_active, 0);
+
+	return 0;
 }
 
 static int s5xxx_resume_noirq(struct device *dev)
 {
 	struct s5xxx_modem *sm = dev_get_drvdata(dev);
-
 	unsigned long flags;
-	int ret;
 
 	s5xxx_publish_kernel_time(sm);
-	ret = zumapro_pcie_modem_set_ap_active(sm->rc_dev, true);
+	gpiod_set_value(sm->ap2cp_active, 1);
 
 	/*
 	 * The work runs only once pm_wq thaws, i.e. after every device resume
@@ -6417,7 +6173,7 @@ static int s5xxx_resume_noirq(struct device *dev)
 	spin_unlock_irqrestore(&sm->lock, flags);
 	mod_delayed_work(sm->pm_wq, &sm->pm_work, 0);
 
-	return ret;
+	return 0;
 }
 
 static const struct dev_pm_ops s5xxx_pm_ops = {
