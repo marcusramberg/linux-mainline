@@ -800,7 +800,7 @@ struct s5xxx_modem {
 	int			cp2ap_irq;
 	int			cp_active_irq;	/* -1 when unavailable */
 	struct workqueue_struct	*pm_wq;
-	struct work_struct	pm_work;
+	struct delayed_work	pm_work;
 	struct mutex		pcie_onoff_lock; /* serialises relink up/down */
 	bool			pm_armed;	/* cp2ap_irq enabled (boot-seq guard) */
 	bool			link_up;	/* RC link powered on (sm->lock) */
@@ -1145,7 +1145,7 @@ static void s5xxx_relink_restore(struct s5xxx_modem *sm)
  * parks between chunks the AP must PERST-relink for every one, which crawls and
  * thrashes the link.  Keep the link up for a short grace period after any FMT
  * traffic (a request delivered to userspace, or a frame we send) so the whole
- * transfer drains at L0; normal idle park resumes once it goes quiet.
+ * transfer drains at L0; s5xxx_pm_work() parks it once that has passed.
  */
 #define S5XXX_FMT_BUSY_MS	500
 static inline void s5xxx_fmt_mark_busy(struct s5xxx_modem *sm)
@@ -1229,7 +1229,8 @@ static irqreturn_t s5xxx_tx_state_irq(int irq, void *data)
  */
 static void s5xxx_pm_work(struct work_struct *work)
 {
-	struct s5xxx_modem *sm = container_of(work, struct s5xxx_modem, pm_work);
+	struct s5xxx_modem *sm = container_of(to_delayed_work(work),
+					      struct s5xxx_modem, pm_work);
 	bool want_up = READ_ONCE(sm->cp_wants_up);
 	unsigned long flags;
 	bool recheck;
@@ -1326,9 +1327,12 @@ static void s5xxx_pm_work(struct work_struct *work)
 		 * still un-drained (txq head != tail), or a doorbell is reserved.
 		 * Tearing down (full PERST + PHY off) on the CP2AP_WAKEUP falling
 		 * edge with a request in flight drops it -- the source of the
-		 * control-channel flakiness.  A later falling edge retries the park;
-		 * under ds_det=1 the CP cycles CP2AP_WAKEUP continuously, so the
-		 * link is never stranded up (worst case power-only, never a hang).
+		 * control-channel flakiness.
+		 *
+		 * Try again after a while when refusing.  An idle CP has nothing
+		 * to raise CP2AP_WAKEUP for, so no later falling edge may come,
+		 * and a link left up holds AP2CP_WAKEUP high, which keeps the
+		 * whole CP out of its sleep state.
 		 *
 		 * Read the (possibly sleeping) GPIO outside sm->lock; commit
 		 * link_up=false only under the lock and only when actually parking,
@@ -1363,6 +1367,9 @@ static void s5xxx_pm_work(struct work_struct *work)
 			if (park) {
 				reset_control_assert(sm->link_rst);
 				dev_dbg(sm->dev, "CP sleep: link down (parked)\n");
+			} else {
+				mod_delayed_work(sm->pm_wq, &sm->pm_work,
+						 msecs_to_jiffies(S5XXX_FMT_BUSY_MS));
 			}
 		}
 	}
@@ -1431,7 +1438,7 @@ static irqreturn_t s5xxx_cp2ap_wakeup_irq(int irq, void *data)
 
 	WRITE_ONCE(sm->cp_wants_up, up);
 	dev_dbg_ratelimited(sm->dev, "CP2AP_WAKEUP irq: level %d\n", up);
-	queue_work(sm->pm_wq, &sm->pm_work);
+	mod_delayed_work(sm->pm_wq, &sm->pm_work, 0);
 	return IRQ_HANDLED;
 }
 
@@ -5069,7 +5076,7 @@ static int s5xxx_dump_boot(struct s5xxx_modem *sm)
 		sm->pm_armed = false;
 	}
 	mutex_unlock(&sm->pcie_onoff_lock);
-	cancel_work_sync(&sm->pm_work);
+	cancel_delayed_work_sync(&sm->pm_work);
 	sm->link_up = true;
 
 	dev_info(sm->dev, "dump boot: resetting the CP into minidump mode\n");
@@ -5770,7 +5777,7 @@ static int s5xxx_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = devm_mutex_init(&pdev->dev, &sm->gnss_codeload_lock);
 	if (ret)
 		return ret;
-	INIT_WORK(&sm->pm_work, s5xxx_pm_work);
+	INIT_DELAYED_WORK(&sm->pm_work, s5xxx_pm_work);
 	init_waitqueue_head(&sm->fmt_tx_wq);
 	INIT_LIST_HEAD(&sm->fmt_tx_queue);
 	spin_lock_init(&sm->fmt_tx_queue_lock);
@@ -6232,7 +6239,7 @@ static void s5xxx_remove(struct pci_dev *pdev)
 	free_irq(sm->cp2ap_irq, sm);
 	if (sm->cp_active_irq >= 0)
 		free_irq(sm->cp_active_irq, sm);
-	cancel_work_sync(&sm->pm_work);
+	cancel_delayed_work_sync(&sm->pm_work);
 	destroy_workqueue(sm->pm_wq);
 
 	cancel_work_sync(&sm->boot_work);
@@ -6408,7 +6415,7 @@ static int s5xxx_resume_noirq(struct device *dev)
 	spin_lock_irqsave(&sm->lock, flags);
 	sm->resume_recheck = true;
 	spin_unlock_irqrestore(&sm->lock, flags);
-	queue_work(sm->pm_wq, &sm->pm_work);
+	mod_delayed_work(sm->pm_wq, &sm->pm_work, 0);
 
 	return ret;
 }
@@ -6454,7 +6461,7 @@ static void s5xxx_shutdown(struct pci_dev *pdev)
 	free_irq(sm->cp2ap_irq, sm);
 	if (sm->cp_active_irq >= 0)
 		free_irq(sm->cp_active_irq, sm);
-	cancel_work_sync(&sm->pm_work);
+	cancel_delayed_work_sync(&sm->pm_work);
 	cancel_work_sync(&sm->boot_work);
 	if (sm->nvec > 1)
 		free_irq(pci_irq_vector(sm->pdev, 1), sm);
