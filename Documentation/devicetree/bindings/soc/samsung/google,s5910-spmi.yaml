@@ -11,7 +11,9 @@ maintainers:
 
 description:
   The S5910 DCXO clock buffer that feeds the Exynos modem (CP), an SPMI slave.
-  The power sequencer of the modem (samsung,s5400-pmu) sets it up.
+  It has no dedicated driver; the CP power sequencer (google,exynos-cp-power)
+  reaches it over SPMI to program its turn-on sequence (LPM off) while the CP is
+  held in reset, so the buffer survives the CP's autonomous sleep.
 
 properties:
   compatible:

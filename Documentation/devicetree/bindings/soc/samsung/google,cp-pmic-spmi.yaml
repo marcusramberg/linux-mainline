@@ -10,8 +10,9 @@ maintainers:
   - Trijal Saha <trijalsaha2012@gmail.com>
 
 description:
-  The PMIC of the Exynos modem, an SPMI slave. The power sequencer of the modem
-  (samsung,s5400-pmu) turns it on and off and sets it up after a reset.
+  The Exynos modem (CP) PMIC, an SPMI slave.  It has no dedicated driver; the CP
+  power sequencer (google,exynos-cp-power) reaches it over SPMI to re-apply a
+  register patch after each CP PMIC reset.
 
 properties:
   compatible:

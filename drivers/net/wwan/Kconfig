@@ -122,20 +122,22 @@ config MTK_T7XX
 	  If unsure, say N.
 
 config S5XXX_MODEM
-	tristate "Samsung Exynos Modem 5300/5400 PCIe WWAN modem driver"
-	depends on PCI && OF
-	depends on GPIOLIB || COMPILE_TEST
-	select FW_LOADER
+	tristate "Samsung Exynos s5xxx modem (PCIe)"
+	depends on PCI
+	# Four root-complex hooks still come from <linux/pcie-zumapro.h>; the
+	# dependency goes when they do.
+	depends on PCI_EXYNOS || COMPILE_TEST
 	help
-	  Enables support for the Samsung Exynos Modem 5300 and 5400, which are
-	  connected over PCIe in phones with the Google Tensor SoCs.
+	  Driver for the discrete Samsung Exynos modem companion chips attached
+	  over PCIe on Google Tensor boards -- the s5300 (Tensor G3) and the
+	  s5400 (Tensor G4). The AP stages the CP bootloader and firmware
+	  sections out of the vendor image, runs the shared-memory boot
+	  handshake to bring the CP online, and then carries the SIT control
+	  channels, the AT and RFS ports, the embedded GNSS receiver's boot
+	  channel and the raw-IP data path.
 
-	  The driver boots the modem and provides its control protocols as WWAN
-	  ports and its data connections as WWAN links. It also boots the GNSS
-	  receiver of the modem.
-
-	  To compile this driver as a module, choose M here: the module will be
-	  called s5xxx_modem.
+	  To compile this driver as a module, choose M here: the module will
+	  be called s5xxx_modem.
 
 	  If unsure, say N.
 

@@ -8,6 +8,7 @@
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/spmi/spmi.h>
+#include <dt-bindings/reset/google,zuma-pcie.h>
 
 / {
 	/*
@@ -22,7 +23,7 @@
 		sdata-gpios = <&gpa3 3 GPIO_ACTIVE_HIGH>;
 		delay-us = <10>;
 
-		pmic@0 {
+		cp_pmic: pmic@0 {
 			compatible = "google,cp-pmic-spmi";
 			reg = <0 SPMI_USID>;
 		};
@@ -33,32 +34,33 @@
 		};
 	};
 
-	/* The modem runs from the battery, like its PMIC and clock buffer. */
-	s5400_vsys: regulator-s5400-vsys {
-		compatible = "regulator-fixed";
-		regulator-name = "s5400-vsys";
-		regulator-always-on;
-	};
-
-	s5400_pmu: s5400-pmu {
-		compatible = "samsung,s5400-pmu";
-		#reset-cells = <0>;
-		vsys-supply = <&s5400_vsys>;
-		enable-gpios = <&gpp12 2 GPIO_ACTIVE_HIGH>;
-		reset-gpios = <&gpp12 3 GPIO_ACTIVE_LOW>;
-		warm-reset-gpios = <&gpp16 3 GPIO_ACTIVE_LOW>;
-		pmic-reset-gpios = <&gpp8 3 GPIO_ACTIVE_HIGH>;
-		dump-gpios = <&gpp16 1 GPIO_ACTIVE_HIGH>;
-		samsung,clock-buffer = <&cp_s5910>;
-
-		port {
-			s5400_pmu_ep: endpoint {
-				remote-endpoint = <&pcie_0_port_ep>;
-			};
-		};
+	/*
+	 * Exynos modem (CP) power/reset sequencer: owns the AP2CP rail GPIOs
+	 * (../fdt.dts gpio_ap2cp_*) and drives the CP PMIC + S5910 over SPMI.
+	 * The PCIe RC (&pcie_0) references it and delegates CP power/reset.
+	 * warm_reset_seq (0x675=0xa1, 0x67d=0xbe) and the S5910 on_seq are in
+	 * the driver.
+	 */
+	cp_power: cp-power {
+		compatible = "google,exynos-cp-power";
+		cp-pwr-gpios = <&gpp12 2 GPIO_ACTIVE_HIGH>;
+		cp-nreset-gpios = <&gpp12 3 GPIO_ACTIVE_HIGH>;
+		cp-pm-wrst-gpios = <&gpp8 3 GPIO_ACTIVE_HIGH>;
+		cp-wrst-gpios = <&gpp16 3 GPIO_ACTIVE_HIGH>;
+		cp-pda-active-gpios = <&gpp16 2 GPIO_ACTIVE_HIGH>;
+		cp-dump-noti-gpios = <&gpp16 1 GPIO_ACTIVE_HIGH>;
+		cp2ap-cp-wrst-gpios = <&gpa7 3 GPIO_ACTIVE_HIGH>;
+		google,cp-pmic = <&cp_pmic>;
+		google,cp-dcxo = <&cp_s5910>;
 	};
 };
 
+/*
+ * Tensor modem (Exynos Modem 5400) on PCIe CH0 / HSI1. The AP2CP rail and
+ * CP2AP wakeup lines match the vendor wiring in ../fdt.dts (gpio_ap2cp_*:
+ * cp_pwr_on gpp12-2, cp_nreset_n gpp12-3, pm_wrst_n gpp8-3, cp_wrst_n
+ * gpp16-3, wake_up gpp16-0, pda_active gpp16-2; cp2ap wake_up gpa5-1).
+ */
 &pcie_0_phy {
 	status = "okay";
 };
@@ -67,67 +69,117 @@
 	status = "okay";
 	pinctrl-0 = <&pcie0_clkreq &pcie0_perst>;
 	pinctrl-names = "default";
-	reset-gpios = <&gph0 0 GPIO_ACTIVE_LOW>;
-	/* The modem reports its boot progress next to where it sends MSIs. */
-	memory-region = <&cp_msi_rmem_reserved>;
+	reset-gpios = <&gph0 0 GPIO_ACTIVE_HIGH>;	/* PERST (gph0-0) */
+	/* AP2CP_WAKEUP: runtime PCIe link-request signal, owned by the RC. */
+	google,cp-wakeup-gpios = <&gpp16 0 GPIO_ACTIVE_HIGH>;
+	/* CP rails + CP PMIC/S5910 (SPMI) sequencing live in the cp-power node. */
+	google,cp-power = <&cp_power>;
 
+	/*
+	 * The CP endpoint, described where it lives: devfn 0 behind the root
+	 * port.  The PCI core attaches this node to the enumerated device,
+	 * which is how the driver reaches the carveouts, the firmware name,
+	 * the sideband GPIOs and the controller's reset lines -- no phandle
+	 * back to the controller, and no scanning the bus for an ID.
+	 *
+	 * The root port is spelled out because a child bus takes its DT node
+	 * from the bridge above it; without a node for the port there is
+	 * nothing for the endpoint to be a child of.
+	 */
 	pcie@0,0 {
-		compatible = "pciclass,0604";
 		reg = <0x0 0x0 0x0 0x0 0x0>;
 		#address-cells = <3>;
 		#size-cells = <2>;
 		device_type = "pci";
 		ranges;
 
-		/* The modem takes the link down instead when it is idle. */
-		aspm-no-l1;
-
-		port {
-			pcie_0_port_ep: endpoint {
-				remote-endpoint = <&s5400_pmu_ep>;
-			};
-		};
-
 		modem@0,0 {
-			compatible = "samsung,s5400-modem", "pci144d,a5a5";
+			compatible = "samsung,s5400-modem";
 			reg = <0x0 0x0 0x0 0x0 0x0>;
 
+			/*
+			 * The GNSS receiver whose firmware this modem stages.
+			 * Its configuration block is filled in from that
+			 * node's properties during the codeload.
+			 */
+			samsung,gnss = <&gnss>;
 			memory-region = <&cp_rmem_reserved>,
 					<&cp_msi_rmem_reserved>,
 					<&cp_pktproc_rmem_reserved>;
 			memory-region-names = "ipc", "msi", "pktproc";
 
+			/*
+			 * The unmodified vendor CP image (ntn_modem/modem.bin);
+			 * the driver parses its TOC and stages the BOOT
+			 * section.  Keyed on the modem part (s5400), not the
+			 * board - komodo and caiman ship byte-identical
+			 * images.  Mirror the on-device modem partition layout
+			 * under /lib/firmware/google/s5400/.
+			 */
 			firmware-name = "google/s5400/modem/images/default/modem.bin";
 
-			resets = <&pcie_0>, <&s5400_pmu>;
-			reset-names = "link", "modem";
+			/*
+			 * The CP's bootloader drops the PCIe link part way
+			 * through its boot and re-requests it over
+			 * CP2AP_WAKEUP, so the park and the retrain are driven
+			 * as the two halves of one reset with a wait in
+			 * between.  The two baseband resets are pulses: a cold
+			 * power cycle to put a crashed CP back in its boot
+			 * ROM, and a warm one that latches dump-notify so it
+			 * comes back running its minidump agent.
+			 */
+			resets = <&pcie_0 ZUMA_PCIE_RESET_LINK>,
+				 <&pcie_0 ZUMA_PCIE_RESET_CP_COLD>,
+				 <&pcie_0 ZUMA_PCIE_RESET_CP_DUMP>;
+			reset-names = "link", "cp-cold", "cp-dump";
 
-			ap2cp-active-gpios = <&gpp16 2 GPIO_ACTIVE_HIGH>;
-			ap2cp-wakeup-gpios = <&gpp16 0 GPIO_ACTIVE_HIGH>;
 			cp2ap-wakeup-gpios = <&gpa5 1 GPIO_ACTIVE_HIGH>;
+			/*
+			 * CP2AP_PHONE_ACTIVE (../fdt.dts
+			 * gpio_cp2ap_phone_active): high while the CP runs; a
+			 * falling edge after ONLINE means the CP crashed.
+			 */
 			cp2ap-active-gpios = <&gpa5 2 GPIO_ACTIVE_HIGH>;
-			partial-reset-gpios = <&gpp21 6 GPIO_ACTIVE_LOW>;
+			/*
+			 * AP2CP_PARTIAL_RST_N (../fdt.dts
+			 * gpio_ap2cp_pmu_reset, gpp21-6): active-low
+			 * partial-reset request MAIN samples; the driver holds
+			 * it high (deasserted) or MAIN self-resets ~200 ms
+			 * after ONLINE.
+			 */
+			cp-partial-rst-gpios = <&gpp21 6 GPIO_ACTIVE_HIGH>;
 		};
 	};
 };
 
 / {
 	reserved-memory {
+		/* CP IPC + boot-image staging (../fdt.dts cp_rmem) */
 		cp_rmem_reserved: cp-rmem@ea400000 {
 			reg = <0x0 0xea400000 0xc00000>;
 			no-map;
 		};
 
+		/* CP MSI status page (../fdt.dts cp_msi_rmem) */
 		cp_msi_rmem_reserved: cp-msi-rmem@f6200000 {
 			reg = <0x0 0xf6200000 0x1000>;
 			no-map;
 		};
 
+		/*
+		 * CP PKTPROC carveout (../fdt.dts cp_rmem_1).  The CP DMAs its
+		 * downlink packet-processor descriptor/buffer rings here; the AP
+		 * publishes the DL info region so MAIN can complete its runtime-IPC
+		 * bring-up (without a valid DL info region the pktproc-class CP never
+		 * arms its legacy FMT/RAW control rings).  CP-side aperture base is
+		 * pktproc_cp_base 0x20000000.
+		 */
 		cp_pktproc_rmem_reserved: cp-pktproc-rmem@e8000000 {
 			reg = <0x0 0xe8000000 0x2000000>;
 			no-map;
 		};
 	};
+
 };
 
 /*
@@ -150,6 +202,34 @@
 		reg = <0>;
 		spi-max-frequency = <3125000>;
 
+		/*
+		 * Receiver configuration, which the vendor keeps in
+		 * /vendor/etc/gnss/gps.cfg and its daemon writes into the
+		 * firmware's config block before staging it.  These are the
+		 * values every Pixel 9 shares; the RF path delays are antenna
+		 * calibration and each board states its own.
+		 */
+		samsung,rf-misc-ctrl = <0x80008001>;
+		samsung,aiding-configuration = <0x00020046>;
+		samsung,mems-data-configuration = <0x25>;
+		samsung,gnss-const-constraint = <0x60ff>;
+		samsung,feature-cfg-set = <0x401>;	/* SDL bypass, meas corr */
+		samsung,feature-cfg-clear = <0x2>;	/* MTPL */
+		samsung,ref-clk-control = <0x24>;
+		samsung,scheduling-enabled = <1>;
+		samsung,dcxo-crystal-type = <1>;
+		samsung,mailbox-disabled = <0>;
+		samsung,vdr-high-end-distance = <200>;
+		samsung,vdr-low-end-distance = <200>;
+		samsung,vdr-high-end-time = <20>;
+		samsung,vdr-low-end-time = <20>;
+		samsung,ubsan-opt = <2>;
+		samsung,ntn-option = <2>;
+		samsung,spi-option = <0>;
+		samsung,timemark-option = <1>;
+		samsung,hibernate-monitor-en = <1>;
+		samsung,custom-nav-options = <1>;
+		samsung,cn0-filter-mode = <1>;
 		/*
 		 * The receiver's own rails (L9S/L10S/L11S).  Consumed here so
 		 * the driver can raise them only while /dev/gnss0 is open;
