@@ -363,6 +363,9 @@ static int s5xxx_pm_prepare(struct device *dev)
 		read_poll_timeout(s5xxx_link_sleep, ret,
 				  !ret || pm_wakeup_pending(), 20000,
 				  SLEEP_TIMEOUT_US, false, sm);
+		/* It can have asked for a link that already was down */
+		if (!ret && gpiod_get_value_cansleep(sm->cp2ap_wakeup))
+			ret = -EBUSY;
 		break;
 	default:
 		ret = -EBUSY;
@@ -391,6 +394,15 @@ static void s5xxx_publish_time(struct s5xxx_modem *sm)
 static int s5xxx_pm_suspend_noirq(struct device *dev)
 {
 	struct s5xxx_modem *sm = dev_get_drvdata(dev);
+
+	/*
+	 * The work has been frozen since before s5xxx_pm_prepare(), and the
+	 * interrupt now waits for the modem to let go of the link again. So a
+	 * request from in between would only be seen after the sleep.
+	 */
+	if (READ_ONCE(sm->state) == S5XXX_STATE_ONLINE &&
+	    gpiod_get_value(sm->cp2ap_wakeup))
+		return -EBUSY;
 
 	s5xxx_publish_time(sm);
 	gpiod_set_value(sm->ap2cp_active, 0);
