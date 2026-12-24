@@ -180,6 +180,6 @@ static struct platform_driver max77779_nvmem_driver = {
 
 module_platform_driver(max77779_nvmem_driver);
 
-MODULE_AUTHOR("Trijal Saha <andreid021101@gmail.com>");
+MODULE_AUTHOR("Trijal Saha <trijalsaha2012@gmail.com>");
 MODULE_DESCRIPTION("NVMEM driver for the Maxim MAX77779 scratchpad");
 MODULE_LICENSE("GPL");

@@ -7,7 +7,7 @@ $schema: http://devicetree.org/meta-schemas/core.yaml#
 title: Samsung eUSB2 to USB 2.0 repeater
 
 maintainers:
-  - Andrei Drimbarean <andreid021101@gmail.com>
+  - Trijal Saha <trijalsaha2012@gmail.com>
 
 description:
   eUSB2 repeater converts between eUSB2 and USB 2.0 signaling levels and
