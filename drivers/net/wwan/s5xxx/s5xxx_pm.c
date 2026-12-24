@@ -194,11 +194,15 @@ static int s5xxx_link_wake(struct s5xxx_modem *sm)
 			return ret;
 
 		spin_lock_bh(&sm->db_lock);
-		sm->link_up = true;
-		sm->link_armed = true;
 		/* Without this the modem keeps what it wanted to send */
-		s5xxx_ring_doorbell(sm, S5XXX_DB_LINK_ACK);
+		ret = s5xxx_ring_doorbell(sm, S5XXX_DB_LINK_ACK);
+		if (!ret) {
+			sm->link_up = true;
+			sm->link_armed = true;
+		}
 		spin_unlock_bh(&sm->db_lock);
+		if (ret)
+			return ret;
 	}
 
 	spin_lock_bh(&sm->db_lock);
