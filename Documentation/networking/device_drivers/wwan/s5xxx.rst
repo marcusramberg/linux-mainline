@@ -18,7 +18,11 @@ depend on the board or on the device.
 
 ``handover.bin``
   64 bytes with the identifiers of the board, which the firmware uses to select
-  its configuration
+  its configuration. The IMEIs of the device can follow them, as two strings of
+  16 bytes each that are padded with zeros, the second of which is empty if the
+  device has one IMEI. Without them the driver takes the IMEIs from the
+  properties ``imei1`` and ``imei2`` of the devicetree node ``/chosen/config``,
+  which only the bootloader of the phone adds.
 
 ``rf_cfg.bin`` (5400 only)
   configuration of the RF part

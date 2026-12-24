@@ -21,6 +21,7 @@
 #include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/slab.h>
+#include <linux/stddef.h>
 #include <linux/string.h>
 
 #include "s5xxx.h"
@@ -67,7 +68,7 @@ struct s5xxx_toc_entry {
 /* What the modem has to know about the board it is on */
 struct s5xxx_handover {
 	u8 config[64];		/* from a file, depends on the board */
-	char imei[2][16];
+	char imei[2][16];	/* from that file, or from the bootloader */
 	char signature[65];	/* from a file, signs the IMEIs */
 } __packed;
 
@@ -147,6 +148,7 @@ static int s5xxx_find_section(const struct firmware *fw, const char *name,
 	return -ENOENT;
 }
 
+/* The bootloader of the phones passes the IMEIs, others don't */
 static int s5xxx_read_imei(struct s5xxx_modem *sm, struct s5xxx_handover *ho)
 {
 	struct device_node *np __free(device_node) =
@@ -154,7 +156,7 @@ static int s5xxx_read_imei(struct s5xxx_modem *sm, struct s5xxx_handover *ho)
 	const char *imei;
 
 	if (!np || of_property_read_string(np, "imei1", &imei)) {
-		dev_err(sm->dev, "the bootloader gave no IMEI\n");
+		dev_err(sm->dev, "no IMEI in handover.bin or from the bootloader\n");
 		return -ENODEV;
 	}
 	strscpy_pad(ho->imei[0], imei);
@@ -167,8 +169,10 @@ static int s5xxx_read_imei(struct s5xxx_modem *sm, struct s5xxx_handover *ho)
 
 static int s5xxx_write_handover(struct s5xxx_modem *sm)
 {
+	const size_t size_imei = offsetof(struct s5xxx_handover, signature);
 	struct s5xxx_handover ho = {};
 	const struct firmware *fw;
+	bool has_imei;
 	int ret;
 
 	ret = s5xxx_request_firmware(sm, &fw, "handover.bin");
@@ -176,8 +180,10 @@ static int s5xxx_write_handover(struct s5xxx_modem *sm)
 		dev_err(sm->dev, "failed to load handover.bin: %d\n", ret);
 		return ret;
 	}
-	if (fw->size == sizeof(ho.config))
-		memcpy(ho.config, fw->data, sizeof(ho.config));
+	/* The IMEIs can follow the configuration */
+	has_imei = fw->size == size_imei;
+	if (fw->size == sizeof(ho.config) || has_imei)
+		memcpy(&ho, fw->data, fw->size);
 	else
 		ret = -EINVAL;
 	release_firmware(fw);
@@ -186,9 +192,18 @@ static int s5xxx_write_handover(struct s5xxx_modem *sm)
 		return ret;
 	}
 
-	ret = s5xxx_read_imei(sm, &ho);
-	if (ret)
-		return ret;
+	if (has_imei) {
+		ho.imei[0][sizeof(ho.imei[0]) - 1] = '\0';
+		ho.imei[1][sizeof(ho.imei[1]) - 1] = '\0';
+		if (!ho.imei[0][0]) {
+			dev_err(sm->dev, "handover.bin has no IMEI\n");
+			return -EINVAL;
+		}
+	} else {
+		ret = s5xxx_read_imei(sm, &ho);
+		if (ret)
+			return ret;
+	}
 
 	ret = s5xxx_request_firmware(sm, &fw, "persist/modem/cpsha");
 	if (ret) {
