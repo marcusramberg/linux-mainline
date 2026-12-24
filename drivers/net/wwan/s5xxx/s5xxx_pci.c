@@ -196,6 +196,12 @@ static void s5xxx_boot_work(struct work_struct *work)
 					      boot_work);
 	int ret = -EIO;
 
+	/*
+	 * A write to gnss_codeload must have finished before the rings are
+	 * used to boot the modem, see s5xxx_gnss_send() for those after it.
+	 */
+	mutex_lock(&sm->gnss_lock);
+
 	if (READ_ONCE(sm->state) == S5XXX_STATE_CRASHED) {
 		s5xxx_stop(sm);
 
@@ -219,6 +225,8 @@ static void s5xxx_boot_work(struct work_struct *work)
 		}
 	}
 
+	mutex_unlock(&sm->gnss_lock);
+
 	s5xxx_online(sm);
 
 	return;
@@ -226,6 +234,7 @@ static void s5xxx_boot_work(struct work_struct *work)
 err_off:
 	s5xxx_link_down(sm);
 	WRITE_ONCE(sm->state, S5XXX_STATE_OFF);
+	mutex_unlock(&sm->gnss_lock);
 }
 
 static void __iomem *s5xxx_map_memory(struct s5xxx_modem *sm, const char *name,

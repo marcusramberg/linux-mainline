@@ -65,6 +65,10 @@ static int s5xxx_gnss_send(struct s5xxx_modem *sm, const void *cmd, u32 len)
 	struct s5xxx_port *port = s5xxx_port_find(sm, S5XXX_CH_GNSS_BOOT);
 	int ret;
 
+	/* A modem that has crashed is booted again, through the same ring */
+	if (READ_ONCE(sm->state) != S5XXX_STATE_ONLINE)
+		return -ENODEV;
+
 	reinit_completion(&sm->gnss_reply);
 
 	ret = s5xxx_ring_send(&sm->rings[S5XXX_RING_RAW], S5XXX_CH_GNSS_BOOT,
