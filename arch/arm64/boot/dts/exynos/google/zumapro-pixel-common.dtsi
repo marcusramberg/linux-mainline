@@ -188,11 +188,22 @@
 
 		regulators {
 			m_buck7_reg: buck7m {
-				/* TPU rail on zumapro */
+				/*
+				 * TPU rail on zumapro.  The bootloader hands the
+				 * TPU power domain over on, and genpd keeps it
+				 * on until its consumer has probed.  Nothing
+				 * declares this supply, so without always-on the
+				 * disable-unused sweep cuts it under a domain
+				 * that still counts as powered, and the next
+				 * access to the block hangs the SoC: its S2MPU
+				 * on the way out of system sleep, or the domain's
+				 * own power-off sequence.
+				 */
 				regulator-name = "vdd_tpu";
 				regulator-min-microvolt = <450000>;
 				regulator-max-microvolt = <1300000>;
 				regulator-ramp-delay = <6250>;
+				regulator-always-on;
 			};
 
 			m_ldo5_reg: ldo5m {
@@ -266,11 +277,16 @@
 			};
 
 			s_buck12_reg: buck12s {
-				/* Aurora DSP. No consumer in mainline. */
+				/*
+				 * Aurora DSP. No consumer in mainline, and the
+				 * AUR power domain stays on like the TPU's: see
+				 * vdd_tpu.
+				 */
 				regulator-name = "vdd_aur";
 				regulator-min-microvolt = <450000>;
 				regulator-max-microvolt = <1300000>;
 				regulator-ramp-delay = <6250>;
+				regulator-always-on;
 			};
 
 			s_buck2_reg: buck2s {
